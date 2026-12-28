@@ -1664,6 +1664,12 @@ impl PhotoApp {
         self.refresh_screen();
     }
 
+    /// The saved settings, for tests.
+    #[doc(hidden)]
+    pub fn settings_for_tests(&mut self) -> &mut settings::Settings {
+        &mut self.settings
+    }
+
     /// Press the notice's button, for tests.
     #[doc(hidden)]
     pub fn press_notice_for_tests(&mut self) {

@@ -3989,3 +3989,49 @@ fn a_survey_marks_only_the_photo_framed() {
     h.settle(&mut app, Duration::from_secs(30));
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Marks another application left in an `.xmp` survive opening the photo, editing it and
+/// changing one of them, in the shelf, in the `.xmp` and in Duckfoot's own sidecar.
+#[test]
+fn marks_from_another_app_survive_being_opened_and_edited() {
+    let dir = scratch_dir("lrmarks");
+    let (a, b) = (dir.join("a.dng"), dir.join("b.dng"));
+    write_dng(&a, 320, 214);
+    write_dng(&b, 320, 214);
+    let marks = photo_engine::AssetMetadata {
+        rating: 4,
+        color_label: Some("green".into()),
+        keywords: vec!["harbour".into()],
+        ..Default::default()
+    };
+    let packet = photo_engine::xmp::packet(&photo_engine::xmp::ExportXmp {
+        marks: Some(&marks),
+        ..Default::default()
+    })
+    .unwrap();
+    std::fs::write(dir.join("a.xmp"), &packet).unwrap();
+
+    let h = Headless::new();
+    let mut app = quiet_app(&h);
+    app.settings_for_tests().xmp_sidecars = true;
+    h.frame(&mut app, Default::default());
+    app.add_to_shelf(&h.gpu(), vec![b.clone(), a.clone()]);
+    h.settle(&mut app, Duration::from_secs(30));
+    app.open_path(&h.gpu(), a.clone());
+    h.settle(&mut app, Duration::from_secs(30));
+    assert_eq!(app.shelf.get(&a).unwrap().metadata, marks, "opening it");
+    app.edit(|s| s.exposure.params.ev = 0.5);
+    assert!(app.flush());
+    let saved = photo_engine::load_sidecar_full(&a).unwrap().unwrap();
+    assert_eq!(saved.metadata, marks, "saving an edit");
+
+    // Another application changes a keyword; then the rating is changed here.
+    std::fs::write(dir.join("a.xmp"), packet.replace("harbour", "lighthouse")).unwrap();
+    app.set_rating_for_path(&a, 2);
+    let xmp = std::fs::read_to_string(dir.join("a.xmp")).unwrap();
+    let now = photo_engine::xmp::parse(&xmp).unwrap().marks().unwrap();
+    assert_eq!(now.rating, 2);
+    assert_eq!(now.keywords, ["lighthouse"], "the .xmp's own keyword stays");
+    assert_eq!(now.color_label.as_deref(), Some("green"));
+    let _ = std::fs::remove_dir_all(&dir);
+}

@@ -160,7 +160,7 @@ impl PhotoApp {
         }
         // A virtual copy's marks are its own; the file's .xmp follows the original.
         if xmp {
-            if let Err(e) = photo_engine::xmp::update_sidecar(p, &metadata) {
+            if let Err(e) = photo_engine::xmp::change_sidecar(p, change) {
                 self.error = Some(format!("Could not update the .xmp sidecar: {e:#}"));
             }
         }
@@ -893,9 +893,12 @@ impl PhotoApp {
                         .collect();
                     (data.stack, data.metadata, snapshots, data.history)
                 }
+                // No sidecar yet: the marks another application left, as the shelf shows
+                // them, so the first save keeps them.
                 Ok(None) => (
                     None,
-                    photo_engine::AssetMetadata::default(),
+                    photo_engine::xmp::seed_metadata(&photo_engine::copies::source_file(path))
+                        .unwrap_or_default(),
                     Vec::new(),
                     Vec::new(),
                 ),

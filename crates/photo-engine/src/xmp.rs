@@ -344,22 +344,77 @@ pub fn merge(existing: &str, marks: &AssetMetadata) -> Result<String, XmpError> 
     )
 }
 
-/// Bring the `.xmp` sidecar beside `photo`, if it has one, in step with `marks`. A photo
-/// with none is left without one: Duckfoot's own sidecar is where its marks live.
-pub fn update_sidecar(photo: &Path, marks: &AssetMetadata) -> anyhow::Result<Option<PathBuf>> {
+/// The same `change` made to the marks in the `.xmp` sidecar beside `photo`, if it has one.
+/// Only what the change touches is written: the file may hold marks Duckfoot never took
+/// (set in another application since, or a label of its own naming), and those stay. A
+/// photo with none is left without one: Duckfoot's own sidecar is where its marks live.
+pub fn change_sidecar(
+    photo: &Path,
+    change: impl FnOnce(&mut AssetMetadata),
+) -> anyhow::Result<Option<PathBuf>> {
     for path in sidecar_paths(photo) {
         if path == photo || !path.is_file() {
             continue;
         }
         let existing = std::fs::read_to_string(&path)?;
-        let merged =
-            merge(&existing, marks).map_err(|e| anyhow::anyhow!("{}: {e}", path.display()))?;
+        let failed = |e: XmpError| anyhow::anyhow!("{}: {e}", path.display());
+        let before = parse(&existing)
+            .map_err(failed)?
+            .marks()
+            .unwrap_or_default();
+        let mut after = before.clone();
+        change(&mut after);
+        let merged = merge_change(&existing, &before, &after).map_err(failed)?;
         if merged != existing {
             crate::fsio::atomic_write_bytes(&path, merged.as_bytes())?;
         }
         return Ok(Some(path));
     }
     Ok(None)
+}
+
+/// [`merge`], for only the marks that differ between `before` and `after`.
+fn merge_change(
+    existing: &str,
+    before: &AssetMetadata,
+    after: &AssetMetadata,
+) -> Result<String, XmpError> {
+    let pick = |all: &[(&'static str, bool)]| -> Vec<&'static str> {
+        all.iter().filter(|(_, on)| *on).map(|(n, _)| *n).collect()
+    };
+    let label = before.color_label != after.color_label;
+    // A pick has no place in a rating: only a rejection does.
+    let rejected = |m: &AssetMetadata| m.flag == Flag::Reject;
+    let owned = pick(&[
+        (
+            "xmp:Rating",
+            before.rating != after.rating || rejected(before) != rejected(after),
+        ),
+        ("xmp:Label", label),
+        ("darktable:colorlabels", label),
+        ("dc:subject", before.keywords != after.keywords),
+    ]);
+    let owned_if_present = pick(&[
+        ("dc:title", before.title != after.title),
+        ("dc:description", before.caption != after.caption),
+        ("dc:creator", before.creator != after.creator),
+        ("dc:rights", before.copyright != after.copyright),
+    ]);
+    if owned.is_empty() && owned_if_present.is_empty() {
+        return Ok(existing.to_string());
+    }
+    let fresh = render(&ExportXmp {
+        marks: Some(after),
+        ..Default::default()
+    });
+    merge_packets(
+        existing,
+        &fresh,
+        MergeRules {
+            owned: &owned,
+            owned_if_present: &owned_if_present,
+        },
+    )
 }
 
 // ── The parser (after LightCraft's `xmp.rs`) ─────────────────────────────────────────
@@ -1181,15 +1236,30 @@ mod tests {
         let photo = dir.join("IMG_1.ARW");
         std::fs::write(&photo, b"not really a raw").unwrap();
         assert_eq!(seed_metadata(&photo), None);
-        assert_eq!(update_sidecar(&photo, &marks(1, None, &[])).unwrap(), None);
+        assert_eq!(change_sidecar(&photo, |m| m.rating = 1).unwrap(), None);
         assert!(!dir.join("IMG_1.xmp").exists(), "a sidecar was made");
 
         let lr = dir.join("IMG_1.xmp");
         std::fs::write(&lr, LIGHTROOM).unwrap();
         assert_eq!(seed_metadata(&photo).unwrap().rating, 4);
         let m = marks(5, Some("red"), &[]);
-        assert_eq!(update_sidecar(&photo, &m).unwrap(), Some(lr.clone()));
+        let all = m.clone();
+        assert_eq!(
+            change_sidecar(&photo, |x| *x = all).unwrap(),
+            Some(lr.clone())
+        );
         assert_eq!(seed_metadata(&photo).unwrap(), m);
+        // One mark changed leaves the others as they are, even one Duckfoot cannot read.
+        std::fs::write(&lr, LIGHTROOM.replace("\"Green\"", "\"Selected client\"")).unwrap();
+        change_sidecar(&photo, |m| m.rating = 2).unwrap();
+        let text = std::fs::read_to_string(&lr).unwrap();
+        let x = parse(&text).unwrap();
+        assert_eq!(x.first("xmp:Rating"), Some("2"), "{text}");
+        assert_eq!(x.first("xmp:Label"), Some("Selected client"), "{text}");
+        assert!(text.contains("harbour"), "{text}");
+        // A change that changes nothing writes nothing.
+        change_sidecar(&photo, |m| m.rating = 2).unwrap();
+        assert_eq!(std::fs::read_to_string(&lr).unwrap(), text);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

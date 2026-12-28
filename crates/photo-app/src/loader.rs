@@ -303,7 +303,7 @@ fn run_file_job(job: FileJob, scan: &ScanProgress) -> Done {
             .map(|_| metadata.clone())
             .map_err(|e| format!("Could not save to {}: {e:#}", path.display()));
             let xmp_error = (xmp && result.is_ok())
-                .then(|| photo_engine::xmp::update_sidecar(&path, &metadata).err())
+                .then(|| photo_engine::xmp::change_sidecar(&path, |m| change(m)).err())
                 .flatten()
                 .map(|e| format!("Could not update the .xmp sidecar: {e:#}"));
             Done::Metadata {
