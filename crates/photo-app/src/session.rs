@@ -210,7 +210,7 @@ impl PhotoApp {
         }
         // A virtual copy's marks are its own; the file's .xmp follows the original.
         if xmp {
-            if let Err(e) = photo_engine::xmp::change_sidecar(p, change) {
+            if let Err(e) = photo_engine::xmp::change_sidecar(p, metadata.rating, change) {
                 self.error = Some(format!("Could not update the .xmp sidecar: {e:#}"));
             }
         }
@@ -222,13 +222,13 @@ impl PhotoApp {
     /// and writes, and before quitting, which would drop them. False if they were not done
     /// in time (a few seconds for one photo, a minute before quitting).
     pub(crate) fn await_metadata_writes(&mut self, path: Option<&Path>) -> bool {
-        let (waiting, seconds) = match path {
-            Some(p) => (self.metadata_writes.contains_key(p), 10),
-            None => (!self.metadata_writes.is_empty(), 60),
+        let (waiting, patience) = match path {
+            Some(p) => (self.metadata_writes.contains_key(p), self.write_patience),
+            None => (!self.metadata_writes.is_empty(), Duration::from_secs(60)),
         };
-        let done = !waiting || self.loader.fence(std::time::Duration::from_secs(seconds));
+        let done = !waiting || self.loader.fence(patience);
         if !done {
-            log::warn!("sidecars were still being written after {seconds} s");
+            log::warn!("sidecars were still being written after {patience:?}");
         }
         done
     }
@@ -527,6 +527,7 @@ impl PhotoApp {
         let set = self.paste_set.clone();
         let paste: loader::StackChange =
             std::sync::Arc::new(move |own: &PhotoStack| set.apply(&copied, own));
+        bulk.paste = Some(paste.clone());
         let paths: Vec<PathBuf> = self.shelf.iter().map(|it| it.path.clone()).collect();
         for path in paths {
             if self.loaded_path.as_ref() == Some(&path) {
@@ -559,8 +560,22 @@ impl PhotoApp {
     }
 
     /// One photo of a paste to all, written (or not) on the file thread.
-    pub(crate) fn pasted(&mut self, path: PathBuf, result: Result<Box<loader::Pasted>, String>) {
+    pub(crate) fn pasted(
+        &mut self,
+        path: PathBuf,
+        mut result: Result<Box<loader::Pasted>, String>,
+    ) {
         self.sidecar_write_done(&path);
+        if let (Ok(pasted), true) = (&mut result, self.is_open_early(&path)) {
+            let paste = self.bulk_paste.as_ref().and_then(|b| b.paste.clone());
+            let after = paste.map_or_else(|| pasted.after.clone(), |paste| paste(&self.stack));
+            if after != self.stack {
+                self.history.checkpoint(&self.stack);
+                pasted.before = Some(std::mem::replace(&mut self.stack, after.clone()));
+                self.needs_render = true;
+            }
+            pasted.after = after;
+        }
         if result.is_ok() {
             if let Some(item) = self.shelf.get_mut(&path) {
                 item.has_sidecar = true;
@@ -576,6 +591,18 @@ impl PhotoApp {
             Err(e) => bulk.failed.push(format!("{} ({e})", file_name(&path))),
         }
         self.bulk_paste_finished();
+    }
+
+    /// A disk that has stopped answering, until what this returns is dropped, for tests.
+    #[doc(hidden)]
+    pub fn stall_the_disk_for_tests(&mut self) -> std::sync::mpsc::Receiver<()> {
+        self.write_patience = Duration::from_millis(50);
+        self.loader.hold_files()
+    }
+
+    /// Whether `path` is open, and was read before what was queued for its sidecar.
+    fn is_open_early(&self, path: &Path) -> bool {
+        self.opened_early.as_deref() == Some(path) && self.loaded_path.as_deref() == Some(path)
     }
 
     /// Say how the paste to all went, once every photo has answered.
@@ -617,8 +644,13 @@ impl PhotoApp {
                 continue;
             }
             undo.waiting += 1;
+            undo.pasted.insert(
+                pasted.path.clone(),
+                (pasted.before.clone(), pasted.after.clone()),
+            );
             *self.metadata_writes.entry(pasted.path.clone()).or_default() += 1;
-            self.loader.file_job(loader::FileJob::Unpaste(pasted));
+            self.loader
+                .file_job(loader::FileJob::Unpaste(Box::new(pasted)));
         }
         self.bulk_undo = Some(undo);
         self.bulk_undo_finished();
@@ -632,6 +664,16 @@ impl PhotoApp {
                 item.has_sidecar = *has_sidecar;
             }
             self.bump_shelf_epoch();
+            let put_back = self
+                .bulk_undo
+                .as_mut()
+                .and_then(|u| u.pasted.remove(&path))
+                .filter(|(_, after)| self.is_open_early(&path) && self.stack == *after);
+            if let Some((before, _)) = put_back {
+                self.history.checkpoint(&self.stack);
+                self.stack = before.unwrap_or_else(|| self.baseline.clone());
+                self.needs_render = true;
+            }
         }
         let Some(undo) = &mut self.bulk_undo else {
             return;
@@ -1039,7 +1081,9 @@ impl PhotoApp {
     /// Point every control at `path`: its sidecar's stack, or defaults.
     pub(crate) fn begin_editing(&mut self, path: &Path) {
         // Marks not on disk yet are only in memory: those stand over what the file says.
-        let marks_in_memory = (!self.await_metadata_writes(Some(path)))
+        let written = self.await_metadata_writes(Some(path));
+        self.opened_early = (!written).then(|| path.to_path_buf());
+        let marks_in_memory = (!written)
             .then(|| self.shelf.get(path).map(|it| it.metadata.clone()))
             .flatten();
         self.error = None;
@@ -1515,7 +1559,7 @@ impl PhotoApp {
         };
         if self.loaded_path.as_ref() != Some(&path) {
             // Another photo is open now: put it back in the file it came from.
-            let _ = photo_engine::update_sidecar(&path, |data| {
+            let written = photo_engine::update_sidecar(&path, |data| {
                 let at = i.min(data.snapshots.len());
                 data.snapshots.insert(
                     at,
@@ -1525,6 +1569,14 @@ impl PhotoApp {
                     },
                 );
             });
+            if let Err(e) = written {
+                self.error = Some(format!(
+                    "Could not put the snapshot back in {}: {e:#}",
+                    file_name(&path)
+                ));
+                // Still there to try again.
+                self.deleted_snapshot = Some((path, i, snapshot));
+            }
             return;
         }
         let at = i.min(self.snapshots.len());

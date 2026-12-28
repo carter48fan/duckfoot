@@ -538,12 +538,16 @@ pub(crate) struct BulkPaste {
     /// Photos the paste made no difference to.
     unchanged: usize,
     failed: Vec<String>,
+    /// What was pasted, for a photo opened before its own turn came.
+    paste: Option<loader::StackChange>,
 }
 
 /// The same, for taking one back.
 #[derive(Default)]
 pub(crate) struct BulkUndo {
     waiting: usize,
+    /// The edits before and after the paste of those still waited for.
+    pasted: HashMap<PathBuf, (Option<PhotoStack>, PhotoStack)>,
     restored: usize,
     edited_since: usize,
     failed: Vec<String>,
@@ -965,6 +969,11 @@ pub struct PhotoApp {
     /// Another Duckfoot is running and has the session and settings: this one leaves both
     /// as they are.
     second_instance: bool,
+    /// The open photo, if it was opened with a write to its sidecar still queued (a slow
+    /// disk): what that write changes is then made to the edits in memory as well.
+    opened_early: Option<PathBuf>,
+    /// How long opening a photo waits for those writes.
+    write_patience: Duration,
     /// After a run that ended badly, the photo that was open then. Until the user opens
     /// one, nothing is decoded: whatever ended that run may do it again.
     held_back: Option<Option<PathBuf>>,
@@ -1215,6 +1224,8 @@ impl PhotoApp {
             quit: false,
             session_lock,
             second_instance,
+            opened_early: None,
+            write_patience: Duration::from_secs(10),
             held_back: None,
             exported_stack: None,
             prefetch: None,

@@ -4184,6 +4184,80 @@ fn undoing_a_paste_to_all_keeps_what_was_done_since() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Opened while a paste to it is still waiting on a slow disk, a photo gets the paste once
+/// it is written, rather than saving its older edits over it; and gives it back.
+#[test]
+fn a_photo_opened_before_its_paste_was_written_gets_it() {
+    let dir = scratch_dir("pasteearly");
+    let ps: Vec<PathBuf> = (1..=2).map(|i| dir.join(format!("p{i}.dng"))).collect();
+    for p in &ps {
+        write_dng(p, 320, 214);
+    }
+    let h = Headless::new();
+    let mut app = quiet_app(&h);
+    h.frame(&mut app, Default::default());
+    app.add_to_shelf(&h.gpu(), ps.clone());
+    h.settle(&mut app, Duration::from_secs(30));
+    app.edit(|s| s.exposure.params.ev = 1.0);
+    app.copy_adjustments();
+    let open_stalled = |app: &mut PhotoApp, p: &Path| {
+        app.open_path(&h.gpu(), p.to_path_buf());
+        let start = std::time::Instant::now();
+        while app.loaded_path() != Some(p) {
+            assert!(start.elapsed() < Duration::from_secs(30), "never opened");
+            h.frame(app, Default::default());
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    };
+
+    let disk = app.stall_the_disk_for_tests();
+    app.paste_to_all_in_shelf();
+    open_stalled(&mut app, &ps[1]);
+    assert_eq!(app.stack().exposure.params.ev, 0.0, "not written yet");
+    drop(disk);
+    h.settle(&mut app, Duration::from_secs(30));
+    assert_eq!(app.stack().exposure.params.ev, 1.0, "the paste arrives");
+
+    app.open_path(&h.gpu(), ps[0].clone());
+    h.settle(&mut app, Duration::from_secs(30));
+    let disk = app.stall_the_disk_for_tests();
+    app.undo_paste_to_all();
+    open_stalled(&mut app, &ps[1]);
+    assert_eq!(app.stack().exposure.params.ev, 1.0);
+    drop(disk);
+    h.settle(&mut app, Duration::from_secs(30));
+    assert_eq!(app.stack().exposure.params.ev, 0.0, "and goes again");
+    assert_eq!(app.error(), None);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A window told to close while marks are being written closes once they are, whatever an
+/// earlier export did.
+#[test]
+fn an_export_that_failed_earlier_does_not_hold_the_window_open() {
+    let dir = scratch_dir("quitafterfail");
+    let (a, b) = (dir.join("a.dng"), dir.join("b.dng"));
+    write_dng(&a, 320, 214);
+    write_dng(&b, 320, 214);
+    let h = Headless::new();
+    let mut app = quiet_app(&h);
+    h.frame(&mut app, Default::default());
+    app.add_to_shelf(&h.gpu(), vec![a.clone(), b.clone()]);
+    h.settle(&mut app, Duration::from_secs(30));
+    app.fail_an_export_for_tests();
+    let disk = app.stall_the_disk_for_tests();
+    app.set_rating_for_path(&b, 3);
+    assert!(!app.request_close(), "a rating is being written");
+    drop(disk);
+    let start = std::time::Instant::now();
+    while app.is_asking_to_quit() && start.elapsed() < Duration::from_secs(30) {
+        h.frame(&mut app, Default::default());
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(app.quitting());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// A photo whose sidecar cannot be read is not copied as if it had no edits.
 #[test]
 fn a_photo_with_a_damaged_sidecar_is_not_copied_unedited() {
@@ -4378,7 +4452,6 @@ fn a_flip_while_cropping_keeps_the_crop_undo_returns_to() {
         y,
         width,
         height,
-        ..Default::default()
     };
     app.edit(|s| s.geometry.crop = crop(0.0, 0.0, 0.5, 1.0));
     let before = app.stack().clone();
@@ -4567,9 +4640,11 @@ fn an_export_missing_its_look_or_watermark_says_so() {
         s.look.enabled = true;
         s.look.params.path = Some(dir.join("gone.cube").to_string_lossy().into_owned());
     });
-    let mut mark = photo_engine::watermark::Watermark::default();
-    mark.text = photo_engine::watermark::ShortText::new(&"A very long name indeed ".repeat(4));
-    mark.size = 20.0;
+    let mark = photo_engine::watermark::Watermark {
+        text: photo_engine::watermark::ShortText::new(&"A very long name indeed ".repeat(4)),
+        size: 20.0,
+        ..Default::default()
+    };
     app.export_settings.watermark = Some(mark);
     let out = dir.join("out.png");
     platform.answer(Response::ExportImage(out.clone()));

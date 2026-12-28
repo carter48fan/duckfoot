@@ -185,9 +185,9 @@ pub enum FileJob {
         paste: StackChange,
     },
     /// Take a paste back off a photo, unless it has been edited since.
-    Unpaste(Pasted),
+    Unpaste(Box<Pasted>),
     /// Answers once every job sent before it is done.
-    Fence(mpsc::Sender<()>),
+    Fence(mpsc::SyncSender<()>),
 }
 
 /// What a paste makes of a photo's edits.
@@ -409,7 +409,9 @@ fn run_file_job(job: FileJob, scan: &ScanProgress) -> Done {
             .map(|_| metadata.clone())
             .map_err(|e| format!("Could not save to {}: {e:#}", path.display()));
             let xmp_error = (xmp && result.is_ok())
-                .then(|| photo_engine::xmp::change_sidecar(&path, |m| change(m)).err())
+                .then(|| {
+                    photo_engine::xmp::change_sidecar(&path, metadata.rating, |m| change(m)).err()
+                })
                 .flatten()
                 .map(|e| format!("Could not update the .xmp sidecar: {e:#}"));
             Done::Metadata {
@@ -710,11 +712,18 @@ impl Loader {
     /// Waits, up to `timeout`, until every file job sent so far is done. True if it got
     /// there. Their answers still arrive in `done` as usual.
     pub fn fence(&self, timeout: std::time::Duration) -> bool {
-        let (tx, rx) = mpsc::channel();
+        let (tx, rx) = mpsc::sync_channel(1);
         if self.file_tx.send(FileJob::Fence(tx)).is_err() {
             return false;
         }
         rx.recv_timeout(timeout).is_ok()
+    }
+
+    /// Keeps the file thread from going further until what this returns is dropped.
+    pub fn hold_files(&self) -> mpsc::Receiver<()> {
+        let (tx, rx) = mpsc::sync_channel(0);
+        let _ = self.file_tx.send(FileJob::Fence(tx));
+        rx
     }
 
     /// What a cancellable folder read asked now is stamped with.

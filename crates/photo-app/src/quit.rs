@@ -18,6 +18,11 @@ impl PhotoApp {
     /// otherwise the app says why, and [`Self::quitting`] is true once it may.
     pub fn request_close(&mut self) -> bool {
         self.closing = if self.still_writing() {
+            // An export that failed before this was told then: only one that fails while it
+            // is waited for keeps the window open.
+            if matches!(self.export, Export::Failed(_)) {
+                self.export = Export::Idle;
+            }
             Some(Closing::Working)
         } else if self.shutdown() {
             self.quit = true;
@@ -125,6 +130,12 @@ impl PhotoApp {
         } else if stay {
             self.closing = None;
         }
+    }
+
+    /// Leave an export failed, as one that was told of earlier, for tests.
+    #[doc(hidden)]
+    pub fn fail_an_export_for_tests(&mut self) {
+        self.export = Export::Failed("for a test".into());
     }
 
     /// Press the closing question's buttons, for tests.
