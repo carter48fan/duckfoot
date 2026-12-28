@@ -394,8 +394,8 @@ impl CutoutStudioState {
 
     /// The studio's controls, wherever they are shown: the desktop's Remove background
     /// tool, or the phone's Tools sheet. Returns whether the preview needs remaking, and whether
-    /// export was pressed.
-    pub fn controls(&mut self, ui: &mut egui::Ui) -> (bool, bool) {
+    /// export was pressed, which it cannot be unless `can_save` (one export at a time).
+    pub fn controls(&mut self, ui: &mut egui::Ui, can_save: bool) -> (bool, bool) {
         let mut trigger_export = false;
         let mut changed = false;
         let caption = |ui: &mut egui::Ui, text: &str| {
@@ -531,8 +531,10 @@ impl CutoutStudioState {
             }
         });
         ui.add_space(2.0);
-        if widgets::button(ui, Kind::Primary, "Save cutout…", ui.available_width())
+        let width = ui.available_width();
+        if widgets::button_enabled(ui, can_save, Kind::Primary, "Save cutout…", width)
             .on_hover_text("A full-size PNG, with the edge settings and touch-ups")
+            .on_disabled_hover_text("An export is still being written")
             .clicked()
         {
             trigger_export = true;

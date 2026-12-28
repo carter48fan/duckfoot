@@ -1129,23 +1129,21 @@ impl PhotoApp {
     /// Export the cutout as the studio has it: a PNG, transparent or on catalog white,
     /// with its edge settings and touch-ups.
     pub(crate) fn export_cutout(&mut self, ctx: &egui::Context) {
-        let mut settings = self.export_settings;
-        settings.format = photo_engine::ExportFormat::Png;
-        settings.remove_background = true;
-        settings.cutout_params = self.cutout_studio.params;
-        settings.matte_color = if self.cutout_studio.export_matte_white {
-            Some([255, 255, 255])
-        } else {
-            None
+        // Its own settings, not the Export dialog's: a resize or a watermark set there has
+        // no place on a cutout. Only what a file may say, and its colours, are taken.
+        let settings = photo_engine::ExportSettings {
+            remove_background: true,
+            cutout_params: self.cutout_studio.params,
+            matte_color: self
+                .cutout_studio
+                .export_matte_white
+                .then_some([255, 255, 255]),
+            metadata: self.export_settings.metadata,
+            strip_location: self.export_settings.strip_location,
+            color_space: self.export_settings.color_space,
+            ..photo_engine::ExportSettings::new(photo_engine::ExportFormat::Png)
         };
-        // Its own settings, not the Export dialog's: saving a cutout leaves those alone.
-        let (dir, name) = self.export_suggestion();
-        let name = std::path::Path::new(&name)
-            .with_extension("png")
-            .to_string_lossy()
-            .into_owned();
-        self.cutout_export = Some(settings);
-        self.request(ctx, platform::Request::ExportImage { dir, name });
+        self.pick_export(ctx, Some(settings));
     }
 
     /// Prepare Cutout Studio with the current photo: renders an interactive ~1400px base image

@@ -108,7 +108,10 @@ impl PhotoApp {
                                         self.looks_body(ui, true);
                                     }
                                     Tool::Cutout => {
-                                        let (changed, save) = self.cutout_studio.controls(ui);
+                                        let can_save =
+                                            !matches!(self.export, Export::Writing { .. });
+                                        let (changed, save) =
+                                            self.cutout_studio.controls(ui, can_save);
                                         if changed {
                                             self.cutout_studio.update_preview_texture(ui.ctx());
                                         }

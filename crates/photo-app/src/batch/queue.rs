@@ -96,8 +96,11 @@ impl ExportQueue {
                 let mut engine = Engine::new(&device);
                 while let Ok(cmd) = cmd_rx.recv() {
                     // A Cancel with no batch running has nothing to stop.
-                    let jobs = match cmd {
-                        WorkerCommand::StartBatch(jobs) => Some(jobs),
+                    let built = match cmd {
+                        WorkerCommand::StartBatch(jobs) => Some(super::Built {
+                            jobs,
+                            failed: Vec::new(),
+                        }),
                         WorkerCommand::Build(request) => {
                             let _ = progress_tx.send(ExportProgressMsg::JobProgress {
                                 completed: 0,
@@ -108,12 +111,12 @@ impl ExportQueue {
                         }
                         WorkerCommand::Cancel => None,
                     };
-                    if let Some(jobs) = jobs {
+                    if let Some(built) = built {
                         // Each photo is already caught on its own; this catches the batch
                         // around them (a scoped thread's panic is re-raised here), so the
                         // queue reports an end instead of running forever.
                         let run = std::panic::AssertUnwindSafe(|| {
-                            run_batch(&device, &queue, &mut engine, jobs, &progress_tx, &stop)
+                            run_batch(&device, &queue, &mut engine, built, &progress_tx, &stop)
                         });
                         if let Err(panic) = std::panic::catch_unwind(run) {
                             let reason = panic
@@ -306,11 +309,12 @@ fn run_batch(
     device: &wgpu::Device,
     queue: &wgpu::Queue,
     engine: &mut Engine,
-    jobs: Vec<ExportJob>,
+    built: super::Built,
     progress_tx: &Sender<ExportProgressMsg>,
     stop: &AtomicBool,
 ) {
-    let total = jobs.len();
+    let super::Built { jobs, failed } = built;
+    let total = jobs.len() + failed.len();
     let _ = progress_tx.send(ExportProgressMsg::Started { total });
     let cancelled = || stop.load(Ordering::SeqCst);
     let (decoded_tx, decoded_rx) = mpsc::sync_channel::<(ExportJob, anyhow::Result<Source>)>(0);
@@ -354,7 +358,7 @@ fn run_batch(
         let done_tx_gpu = done_tx.clone();
         drop(done_tx);
         let counter = scope.spawn(move || {
-            let (mut completed, mut errors) = (0, Vec::new());
+            let (mut completed, mut errors) = (0, failed);
             for (job, outcome) in done_rx {
                 let name = job
                     .source_path
@@ -476,7 +480,28 @@ fn render(
 }
 
 /// Size, sharpen, encode and write it, through the same path the single export uses.
+/// Why an export onto its own photo is refused.
+pub(crate) const OVER_ORIGINAL: &str =
+    "that is the original photo, which Duckfoot never writes over: choose another name";
+
+/// Whether writing `output` would replace the photo `source` is made from, by whatever
+/// name or symlink it is reached.
+pub(crate) fn is_original(output: &std::path::Path, source: &std::path::Path) -> bool {
+    let source = photo_engine::copies::source_file(source);
+    if output == source {
+        return true;
+    }
+    match (fs::canonicalize(output), fs::canonicalize(&source)) {
+        (Ok(a), Ok(b)) => a == b,
+        // Nothing there yet to replace.
+        _ => false,
+    }
+}
+
 fn write((exported, gain): Rendered, job: &ExportJob) -> anyhow::Result<()> {
+    if is_original(&job.output_path, &job.source_path) {
+        anyhow::bail!(OVER_ORIGINAL);
+    }
     if let Some(parent) = job.output_path.parent() {
         fs::create_dir_all(parent)?;
     }

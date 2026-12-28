@@ -20,10 +20,35 @@ impl PhotoApp {
     }
 
     pub(crate) fn pick_and_export(&mut self, ctx: &egui::Context) {
-        // A cutout's picker closed without a choice must not turn this export into one.
-        self.cutout_export = None;
-        let (dir, name) = self.export_suggestion();
+        self.pick_export(ctx, None);
+    }
+
+    /// Ask where to export the open photo. What is exported is the photo as it is now: the
+    /// window stays live behind the picker, and by its answer another may be open.
+    pub(crate) fn pick_export(
+        &mut self,
+        ctx: &egui::Context,
+        cutout: Option<photo_engine::ExportSettings>,
+    ) {
+        if self.dialog_is_open() {
+            return;
+        }
+        let format = cutout
+            .as_ref()
+            .map_or(self.export_settings.format, |c| c.format);
+        let (dir, name) = self.export_suggestion(format.extension());
+        self.pending_export = self.capture_export(cutout);
         self.request(ctx, platform::Request::ExportImage { dir, name });
+    }
+
+    /// A picker is still open, so another cannot be: said, rather than ignored, and what
+    /// the open one is for is left as it is.
+    pub(crate) fn dialog_is_open(&mut self) -> bool {
+        let busy = self.platform.busy();
+        if busy {
+            self.set_status("Answer the dialog that is already open first");
+        }
+        busy
     }
 
     /// Pickers for photos start next time in the folder this one came from.
@@ -81,26 +106,37 @@ impl PhotoApp {
                     self.batch_output_dir = Some(dir);
                     self.save_settings();
                 }
-                platform::Response::ExportImage(path) if self.cutout_export.is_some() => {
-                    self.settings.export_dir = path.parent().map(Path::to_path_buf);
-                    self.save_settings();
-                    if let Some(settings) = self.cutout_export.take() {
-                        self.export_with(gpu, path, settings);
-                    }
-                }
                 platform::Response::ExportImage(path) => {
+                    let Some(what) = self
+                        .pending_export
+                        .take()
+                        .or_else(|| self.capture_export(None))
+                    else {
+                        self.export = Export::Failed("no photo is open".into());
+                        continue;
+                    };
                     self.settings.export_dir = path.parent().map(Path::to_path_buf);
-                    if let Ok(format) = photo_engine::ExportFormat::from_path(&path) {
-                        self.export_settings.format = format;
+                    // A cutout's settings are its own: the Export dialog's stay as they are.
+                    if what.cutout.is_none() {
+                        if let Ok(format) = photo_engine::ExportFormat::from_path(&path) {
+                            self.export_settings.format = format;
+                        }
+                        self.settings.export = Some(self.export_settings);
                     }
-                    self.settings.export = Some(self.export_settings);
                     self.save_settings();
-                    self.export_to(gpu, path);
+                    self.export_to(gpu, path, what);
                 }
                 platform::Response::ImportPreset(path) => self.import_preset(&path),
                 platform::Response::DisplayProfile(path) => self.use_display_profile(path),
                 platform::Response::PrinterProfile(path) => self.use_printer_profile(path),
-                platform::Response::LookFile(path) => self.use_look_file(path),
+                platform::Response::LookFile(path) => {
+                    let asked_for = self.look_for.take();
+                    if asked_for.is_none() || asked_for == self.loaded_path {
+                        self.use_look_file(path);
+                    } else {
+                        self.set_status("The look was for another photo: choose it again");
+                    }
+                }
                 platform::Response::LowMemory => self.release_memory(),
                 platform::Response::ExportPreset(path) => {
                     if let Some(preset) = self.exporting_preset.take() {

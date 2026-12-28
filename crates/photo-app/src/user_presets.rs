@@ -180,6 +180,9 @@ impl crate::PhotoApp {
 
     pub(crate) fn export_user_preset(&mut self, ctx: &egui::Context, i: usize) {
         if let Some((_, preset)) = self.user_presets.get(i).cloned() {
+            if self.dialog_is_open() {
+                return;
+            }
             let name = preset.file_name();
             self.exporting_preset = Some(preset);
             self.request(ctx, crate::platform::Request::ExportPreset { name });

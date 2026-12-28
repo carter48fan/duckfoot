@@ -2037,7 +2037,8 @@ impl PhotoApp {
 
     /// The cutout's controls in the Tools sheet, its preview on the photo above.
     fn cutout_controls(&mut self, ui: &mut egui::Ui) {
-        let (changed, export) = self.cutout_studio.controls(ui);
+        let can_save = !matches!(self.export, Export::Writing { .. });
+        let (changed, export) = self.cutout_studio.controls(ui, can_save);
         if changed {
             self.cutout_studio.update_preview_texture(ui.ctx());
         }

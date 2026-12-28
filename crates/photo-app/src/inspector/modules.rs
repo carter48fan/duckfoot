@@ -1138,7 +1138,10 @@ impl PhotoApp {
                         .as_deref()
                         .and_then(|p| std::path::Path::new(p).parent())
                         .map(std::path::PathBuf::from);
-                    self.request(ui.ctx(), platform::Request::LookFile { from });
+                    if !self.dialog_is_open() {
+                        self.look_for = self.loaded_path.clone();
+                        self.request(ui.ctx(), platform::Request::LookFile { from });
+                    }
                 }
             }
             InspectorSectionId::Heal => {

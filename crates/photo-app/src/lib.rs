@@ -516,6 +516,16 @@ pub(crate) enum NoticeAction {
     LeaveUnsaved,
 }
 
+/// What an export writes, taken when its picker was opened.
+#[derive(Debug, Clone)]
+pub(crate) struct PendingExport {
+    source: PathBuf,
+    stack: PhotoStack,
+    touchups: Vec<photo_engine::rembg::TouchupDab>,
+    /// The Remove background tool's own settings, when the cutout is what is saved.
+    cutout: Option<photo_engine::ExportSettings>,
+}
+
 /// A paste onto every photo on the shelf: what it did so far, and how many photos the
 /// file thread has still to answer for.
 #[derive(Default)]
@@ -889,9 +899,10 @@ pub struct PhotoApp {
     pub batch_output_dir: Option<PathBuf>,
     /// How the single export writes: format, quality, size, depth, sharpening, metadata.
     pub export_settings: photo_engine::ExportSettings,
-    /// The Remove background tool's save, while its file picker is open: its own settings,
-    /// so saving a cutout leaves the Export dialog's as they were.
-    pub(crate) cutout_export: Option<photo_engine::ExportSettings>,
+    /// What is being exported, while the picker asking where is open.
+    pub(crate) pending_export: Option<PendingExport>,
+    /// The photo a look file was asked for.
+    pub(crate) look_for: Option<PathBuf>,
     pub color_eq_tab: ColorEqTab,
     /// Targeted Adjustment Tool (TAT) mode and active on-image drag state.
     pub tat_mode: Option<tat::TatMode>,
@@ -1166,7 +1177,8 @@ impl PhotoApp {
             info_open: false,
             batch_output_dir: None,
             export_settings: photo_engine::ExportSettings::new(photo_engine::ExportFormat::Jpeg),
-            cutout_export: None,
+            pending_export: None,
+            look_for: None,
             color_eq_tab: ColorEqTab::default(),
             tat_mode: None,
             tat_drag: None,
@@ -1627,6 +1639,21 @@ impl PhotoApp {
     /// The size the photo's stage got last frame.
     pub fn stage_size(&self) -> egui::Vec2 {
         self.last_panel
+    }
+
+    /// What the Export dialog's button does.
+    #[doc(hidden)]
+    pub fn ask_to_export_for_tests(&mut self, ctx: &egui::Context) {
+        self.pick_and_export(ctx);
+    }
+
+    /// Why the last export failed, if it did.
+    #[doc(hidden)]
+    pub fn export_failure_for_tests(&self) -> Option<&str> {
+        match &self.export {
+            Export::Failed(e) => Some(e),
+            _ => None,
+        }
     }
 
     /// No export is being written.

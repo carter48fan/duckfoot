@@ -303,6 +303,8 @@ struct FakeState {
     requests: Vec<Request>,
     answers: Vec<Response>,
     leaves: usize,
+    /// A dialog is open, as far as the app is told.
+    busy: bool,
 }
 
 impl FakePlatform {
@@ -329,6 +331,10 @@ impl Platform for FakePlatform {
 
     fn leave(&mut self) {
         self.0.lock().unwrap().leaves += 1;
+    }
+
+    fn busy(&self) -> bool {
+        self.0.lock().unwrap().busy
     }
 }
 
@@ -4192,5 +4198,78 @@ fn a_photo_with_a_damaged_sidecar_is_not_copied_unedited() {
     app.make_virtual_copy(&h.gpu(), &b);
     assert_eq!(app.shelf.len(), 2);
     assert!(app.error().is_some_and(|e| e.contains("b.dng")));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A JPEG exported as a JPEG: the name offered is not the photo's own, nor any file's, and
+/// choosing the photo itself anyway is refused.
+#[test]
+fn an_export_never_replaces_the_original() {
+    let dir = scratch_dir("exportoriginal");
+    let a = dir.join("a.jpg");
+    image::RgbImage::new(64, 48).save(&a).unwrap();
+    std::fs::write(dir.join("a-edited.jpg"), b"an earlier export").unwrap();
+    let original = std::fs::read(&a).unwrap();
+    let h = Headless::new();
+    let platform = FakePlatform::default();
+    let mut app = PhotoApp::with_platform(&h.gpu(), Box::new(platform.clone()));
+    h.frame(&mut app, Default::default());
+    app.add_to_shelf(&h.gpu(), vec![a.clone()]);
+    h.settle(&mut app, Duration::from_secs(30));
+    app.ask_to_export_for_tests(&h.ctx);
+    let asked = platform.0.lock().unwrap().requests.pop();
+    let Some(Request::ExportImage { dir: at, name }) = asked else {
+        panic!("{asked:?}");
+    };
+    assert_eq!((at, name.as_str()), (dir.clone(), "a-edited-2.jpg"));
+
+    #[cfg(unix)]
+    let link = {
+        let link = dir.join("link.jpg");
+        std::os::unix::fs::symlink(&a, &link).unwrap();
+        link
+    };
+    #[cfg(not(unix))]
+    let link = a.clone();
+    for target in [a.clone(), link] {
+        platform.answer(Response::ExportImage(target));
+        settle_export(&h, &mut app);
+        assert!(std::fs::read(&a).unwrap() == original, "original replaced");
+        let said = app.export_failure_for_tests().expect("refused");
+        assert!(said.contains("original"), "{said}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The window stays live behind a desktop's file dialog: what is exported is the photo the
+/// dialog was opened for, as it was then, and asking for anything else meanwhile changes
+/// nothing.
+#[test]
+fn an_export_is_of_the_photo_it_was_asked_for() {
+    let dir = scratch_dir("exportasked");
+    let (a, b) = (dir.join("a.png"), dir.join("b.png"));
+    image::RgbImage::new(64, 48).save(&a).unwrap();
+    image::RgbImage::new(30, 90).save(&b).unwrap();
+    let h = Headless::new();
+    let platform = FakePlatform::default();
+    let mut app = PhotoApp::with_platform(&h.gpu(), Box::new(platform.clone()));
+    h.frame(&mut app, Default::default());
+    app.add_to_shelf(&h.gpu(), vec![a.clone(), b.clone()]);
+    h.settle(&mut app, Duration::from_secs(30));
+    assert_eq!(app.loaded_path(), Some(a.as_path()));
+    app.ask_to_export_for_tests(&h.ctx);
+    platform.0.lock().unwrap().busy = true;
+
+    app.open_path(&h.gpu(), b.clone());
+    h.settle(&mut app, Duration::from_secs(30));
+    app.ask_to_export_for_tests(&h.ctx);
+    assert_eq!(platform.0.lock().unwrap().requests.len(), 1, "one dialog");
+
+    platform.0.lock().unwrap().busy = false;
+    let out = dir.join("out.png");
+    platform.answer(Response::ExportImage(out.clone()));
+    settle_export(&h, &mut app);
+    assert_eq!(app.export_failure_for_tests(), None);
+    assert_eq!(image::image_dimensions(&out).unwrap(), (64, 48), "not B");
     let _ = std::fs::remove_dir_all(&dir);
 }
