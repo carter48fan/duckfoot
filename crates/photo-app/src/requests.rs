@@ -112,6 +112,7 @@ impl PhotoApp {
                         .take()
                         .or_else(|| self.capture_export(None))
                     else {
+                        self.platform.export_abandoned(&path);
                         self.export = Export::Failed("no photo is open".into());
                         continue;
                     };
@@ -144,8 +145,15 @@ impl PhotoApp {
                             &path,
                             preset.to_json().as_bytes(),
                         ) {
+                            // Where it went, on a phone: no dialog asked.
+                            Ok(()) if self.platform.can_share() => {
+                                self.set_status(format!("Exported {}", path.display()))
+                            }
                             Ok(()) => self.set_status(format!("Exported {}", file_name(&path))),
-                            Err(e) => self.error = Some(format!("{}: {e:#}", path.display())),
+                            Err(e) => {
+                                self.platform.export_abandoned(&path);
+                                self.error = Some(format!("{}: {e:#}", path.display()));
+                            }
                         }
                     }
                 }

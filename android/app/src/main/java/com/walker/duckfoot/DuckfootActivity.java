@@ -136,8 +136,16 @@ public class DuckfootActivity extends NativeActivity {
 
     /** The shared Pictures directory; exports go in a Duckfoot folder inside it. */
     public String picturesDir() {
-        File pictures = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_PICTURES);
-        File duckfoot = new File(pictures, "Duckfoot");
+        return sharedDir(Environment.DIRECTORY_PICTURES);
+    }
+
+    /** The shared Download directory, for what Android will not have among the pictures. */
+    public String downloadsDir() {
+        return sharedDir(Environment.DIRECTORY_DOWNLOADS);
+    }
+
+    private static String sharedDir(String kind) {
+        File duckfoot = new File(Environment.getExternalStoragePublicDirectory(kind), "Duckfoot");
         if (!duckfoot.exists()) {
             duckfoot.mkdirs();
         }

@@ -7,7 +7,8 @@
 //! what the user picks into the app's private library directory and passes the copies'
 //! paths here. Sidecars then work unchanged, beside the copies. Exports go straight to
 //! the shared `Pictures/Duckfoot`, which apps may write to without a permission from
-//! Android 11 on. See docs/ANDROID_AUDIT.md (B3) for the fuller model this stands in for.
+//! Android 11 on. It takes only what Android knows for a picture; anything else (a preset,
+//! JPEG XL on most phones) goes to `Download/Duckfoot`, which takes any file.
 //!
 //! Threading: every call into Java happens on the event-loop thread, which is attached
 //! to the VM once. The activity's own threads never call into Rust except
@@ -25,7 +26,7 @@ use jni::{JNIEnv, JavaVM, NativeMethod};
 use photo_app::dam::FolderBookmark;
 use photo_app::platform::{Platform, Request, Response};
 use winit::event_loop::EventLoopProxy;
-use winit::platform::android::activity::AndroidApp;
+use winit::platform::android::activity::{AndroidApp, MainEvent, PollEvent};
 use winit::platform::android::EventLoopBuilderExtAndroid;
 
 /// Lets `nativeWake`, called on an activity thread, reach the event loop.
@@ -50,8 +51,18 @@ fn android_main(app: AndroidApp) {
     // A panic's message otherwise goes to stderr, which Android discards.
     std::panic::set_hook(Box::new(|info| log::error!("panic: {info}")));
 
-    if let Err(e) = run(app) {
+    if let Err(e) = run(app.clone()) {
         log::error!("duckfoot stopped: {e:#}");
+    }
+    // Returning ends the activity, and the message on it: stay, answering the system, until
+    // its OK ends the process or the system closes the activity.
+    let mut showing = FAILED_TO_START.load(std::sync::atomic::Ordering::SeqCst);
+    while showing {
+        app.poll_events(Some(std::time::Duration::from_millis(500)), |event| {
+            if let PollEvent::Main(MainEvent::Destroy) = event {
+                showing = false;
+            }
+        });
     }
 }
 
@@ -64,6 +75,7 @@ fn run(app: AndroidApp) -> anyhow::Result<()> {
     let bridge = Bridge::new(&app)?;
     let library = bridge.dir("libraryDir")?;
     let pictures = bridge.dir("picturesDir")?;
+    let downloads = bridge.dir("downloadsDir")?;
     log::info!(
         "library {}, exports {}",
         library.display(),
@@ -90,6 +102,7 @@ fn run(app: AndroidApp) -> anyhow::Result<()> {
                     bridge: bridge.clone(),
                     library: library.clone(),
                     pictures: pictures.clone(),
+                    downloads: downloads.clone(),
                     answered: Vec::new(),
                 })
             }),
@@ -276,6 +289,8 @@ struct AndroidPlatform {
     library: PathBuf,
     /// Shared `Pictures/Duckfoot`: where exports land, visible to the gallery.
     pictures: PathBuf,
+    /// Shared `Download/Duckfoot`: what the pictures folder will not take.
+    downloads: PathBuf,
     /// Answers that needed no activity.
     answered: Vec<Response>,
 }
@@ -286,17 +301,19 @@ impl AndroidPlatform {
             .call_void("requestPick", "(I)V", &[JValue::Int(kind)]);
     }
 
-    fn exports_dir(&mut self) -> Option<PathBuf> {
-        match std::fs::create_dir_all(&self.pictures) {
-            Ok(()) => Some(self.pictures.clone()),
-            Err(e) => {
-                self.answered.push(Response::Status(format!(
-                    "cannot write to {}: {e}",
-                    self.pictures.display()
-                )));
-                None
-            }
-        }
+    /// A new empty file for an export called `name`: among the pictures if Android takes it
+    /// for one, and in the downloads if not. The status bar says so if neither will have it.
+    fn claim(&mut self, name: &str) -> Option<PathBuf> {
+        let claimed = unused_name(&self.pictures, name).or_else(|e| {
+            log::info!("{name} is not for the pictures folder: {e}");
+            unused_name(&self.downloads, name)
+        });
+        claimed
+            .map_err(|e| {
+                self.answered
+                    .push(Response::Status(format!("Cannot save {name}: {e}")))
+            })
+            .ok()
     }
 }
 
@@ -307,23 +324,22 @@ impl Platform for AndroidPlatform {
             Request::AddImages { .. } => self.pick(PICK_ADD),
             Request::BrowseFolder { .. } => self.pick(PICK_FOLDER),
             // No save dialog: exports go where the gallery finds them.
-            Request::BatchOutputDir { .. } => {
-                if let Some(dir) = self.exports_dir() {
-                    self.answered.push(Response::BatchOutputDir(dir));
-                }
-            }
+            Request::BatchOutputDir { .. } => match std::fs::create_dir_all(&self.pictures) {
+                Ok(()) => self
+                    .answered
+                    .push(Response::BatchOutputDir(self.pictures.clone())),
+                Err(e) => self.answered.push(Response::Status(format!(
+                    "cannot write to {}: {e}",
+                    self.pictures.display()
+                ))),
+            },
             Request::ExportImage { name, .. } => {
-                if let Some(dir) = self.exports_dir() {
-                    let path = unused_name(&dir, &name);
-                    self.answered.push(Response::ExportImage(path));
-                }
+                let path = self.claim(&name);
+                self.answered.extend(path.map(Response::ExportImage));
             }
-            // Beside the exports, where a file manager or the share sheet finds it.
             Request::ExportPreset { name } => {
-                if let Some(dir) = self.exports_dir() {
-                    let path = unused_name(&dir, &name);
-                    self.answered.push(Response::ExportPreset(path));
-                }
+                let path = self.claim(&name);
+                self.answered.extend(path.map(Response::ExportPreset));
             }
             Request::Share { path } => {
                 if let Some(path) = path.to_str() {
@@ -409,6 +425,16 @@ impl Platform for AndroidPlatform {
         });
     }
 
+    fn export_abandoned(&mut self, path: &Path) {
+        // Only the empty file its name was claimed with: it would show in the gallery as a
+        // broken picture.
+        if std::fs::metadata(path).is_ok_and(|m| m.is_file() && m.len() == 0) {
+            if let Err(e) = std::fs::remove_file(path) {
+                log::warn!("could not remove {}: {e}", path.display());
+            }
+        }
+    }
+
     fn export_completed(&mut self, path: &Path) {
         if let Some(path) = path.to_str() {
             self.bridge.call_with_string("scanMediaFile", path);
@@ -417,30 +443,32 @@ impl Platform for AndroidPlatform {
 }
 
 /// `name` in `dir`, or `stem (2).ext`, `stem (3).ext`… if that is taken. Exporting the
-/// same photo twice must not silently replace the first file in someone's gallery.
-fn unused_name(dir: &Path, name: &str) -> PathBuf {
-    // Claimed by creating it, not by checking it is absent: two exports at once (a single
-    // and a batch) cannot both be handed the same name (L-23). The export writes over the
-    // empty file.
-    let claim = |p: &Path| {
-        std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(p)
-            .is_ok()
-    };
-    let first = dir.join(name);
-    if claim(&first) {
-        return first;
-    }
-    let name = Path::new(name);
-    let stem = name
+/// same photo twice must not silently replace the first file in someone's gallery. Any
+/// error but a taken name ends the search: the folder will not have the next name either.
+fn unused_name(dir: &Path, name: &str) -> std::io::Result<PathBuf> {
+    std::fs::create_dir_all(dir)?;
+    let split = Path::new(name);
+    let stem = split
         .file_stem()
         .and_then(|s| s.to_str())
         .unwrap_or("export");
-    let ext = name.extension().and_then(|s| s.to_str()).unwrap_or("png");
-    (2..10_000)
-        .map(|n| dir.join(format!("{stem} ({n}).{ext}")))
-        .find(|p| claim(p))
-        .unwrap_or(first)
+    let ext = split.extension().and_then(|s| s.to_str()).unwrap_or("png");
+    let names =
+        std::iter::once(name.to_string()).chain((2..10_000).map(|n| format!("{stem} ({n}).{ext}")));
+    for name in names {
+        let path = dir.join(name);
+        // Claimed by creating it, not by checking it is absent: two exports at once (a
+        // single and a batch) cannot both be handed the same name (L-23). The export
+        // writes over the empty file.
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)
+        {
+            Ok(_) => return Ok(path),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Err(std::io::ErrorKind::AlreadyExists.into())
 }

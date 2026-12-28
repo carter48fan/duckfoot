@@ -153,6 +153,7 @@ impl PhotoApp {
             Some(Err(e))
         } else {
             // Neither written nor failed: cancelled.
+            self.platform.export_abandoned(&path);
             self.set_status("Export cancelled");
             self.export = Export::Idle;
             return;
@@ -192,6 +193,7 @@ impl PhotoApp {
                 self.export = Export::Done { path, seconds };
             }
             Some(Err(e)) => {
+                self.platform.export_abandoned(&path);
                 self.set_status(format!("Export failed: {e}"));
                 self.export = Export::Failed(e);
             }
