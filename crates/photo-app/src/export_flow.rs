@@ -56,10 +56,12 @@ impl PhotoApp {
         let queue = self
             .single_export
             .get_or_insert_with(|| batch::ExportQueue::new(gpu.device.clone(), gpu.queue.clone()));
+        let stack = job.stack.clone();
         queue.start_batch(vec![job]);
         self.export = Export::Writing {
             path,
             source: Some(source),
+            stack: Box::new(stack),
             started: Instant::now(),
         };
     }
@@ -107,6 +109,7 @@ impl PhotoApp {
         let Export::Writing {
             path,
             source,
+            stack,
             started,
         } = &mut self.export
         else {
@@ -125,6 +128,7 @@ impl PhotoApp {
             return;
         };
         let (path, seconds) = (path.clone(), started.elapsed().as_secs_f32());
+        let stack = std::mem::take(&mut **stack);
         let outcome = if success == total {
             Some(Ok(()))
         } else if let Some((_, e)) = errors.pop() {
@@ -145,7 +149,7 @@ impl PhotoApp {
             Some(Ok(())) => {
                 self.platform.export_completed(&path);
                 if let Some(source) = source {
-                    self.exported_copy(&source);
+                    self.exported_copy(&source, &stack);
                 }
                 let msg = crate::i18n::tr_args(
                     "exported",

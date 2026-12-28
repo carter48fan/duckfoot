@@ -370,6 +370,8 @@ enum Export {
         path: PathBuf,
         /// The photo exported, as it was when the export began.
         source: Option<PathBuf>,
+        /// And the edits it was exported with.
+        stack: Box<PhotoStack>,
         started: Instant,
     },
     Done {
@@ -896,6 +898,8 @@ pub struct PhotoApp {
     /// Where a swipe across the stage began, to step photos when it ends.
     /// A photo step asked for where there was no `Gpu` to do it with.
     pending_step: Option<isize>,
+    /// The library copy last exported, and the edits it was exported with.
+    exported_stack: Option<(PathBuf, PhotoStack)>,
     /// The library deletion under way is the exported copies' sweep: no notice for it.
     quiet_library_delete: bool,
     /// The photo to open in place of one just taken off the shelf, which happens where
@@ -1152,6 +1156,7 @@ impl PhotoApp {
             pending_open: None,
             pending_alone: None,
             pending_leave: None,
+            exported_stack: None,
             prefetch: None,
             step_dir: 1,
             layout: compact::Layout::Desktop,
@@ -1229,8 +1234,8 @@ impl PhotoApp {
         // Missing photos are shelved too, and shown as missing. One photo at a time starts
         // each session empty: the photo is chosen anew, from the gallery it lives in.
         let shelf = if self.single_photo() {
-            // What was exported last time and still open when the app closed goes now.
-            self.sweep_exported_copies();
+            // What was exported last time goes once another photo is opened, not now: with
+            // nothing open yet, the user may be here to go on with that one.
             Vec::new()
         } else {
             s.shelf

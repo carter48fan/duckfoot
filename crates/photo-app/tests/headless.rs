@@ -3224,8 +3224,9 @@ fn gone(h: &Headless, app: &mut PhotoApp, path: &Path) -> bool {
 }
 
 /// A phone's photo editor keeps no gallery: once a photo is exported, its library copy
-/// (and sidecar) goes as soon as another replaces it, or on the next launch. One never
-/// exported stays, so its edits come back if it is picked again.
+/// (and sidecar) goes as soon as another replaces it, in this session or the next. One
+/// never exported, or edited since its export, stays, so its edits come back if it is
+/// picked again.
 #[test]
 fn a_phone_deletes_an_exported_copy_once_it_is_left() {
     let dir = scratch_dir("exported-copies");
@@ -3280,9 +3281,41 @@ fn a_phone_deletes_an_exported_copy_once_it_is_left() {
     }
     let mut app = PhotoApp::with_platform(&h.gpu(), Box::new(platform));
     h.settle(&mut app, Duration::from_secs(30));
-    assert!(gone(&h, &mut app, &c), "C goes on the next launch");
+    for _ in 0..20 {
+        h.frame(&mut app, Default::default());
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(c.exists(), "launching alone deletes nothing");
+    say(Response::OpenImage(b.clone()));
+    h.settle(&mut app, Duration::from_secs(30));
+    assert!(gone(&h, &mut app, &c), "C goes once B is opened");
     assert!(b.exists());
     assert_eq!(app.error(), None);
+
+    // B exported, then edited on: the export does not show those edits, so B stays. So it
+    // does when they were made while the export was being written, or a launch later.
+    say(Response::ExportImage(out.join("b.jpg")));
+    settle_export(&h, &mut app);
+    app.edit(|s| s.exposure.params.ev = 0.9);
+    write_dng(&a, 320, 214);
+    say(Response::OpenImage(a.clone()));
+    h.settle(&mut app, Duration::from_secs(30));
+    say(Response::ExportImage(out.join("a2.jpg")));
+    h.frame(&mut app, Default::default());
+    app.edit(|s| s.exposure.params.ev = 0.8);
+    settle_export(&h, &mut app);
+    say(Response::OpenImage(b.clone()));
+    h.settle(&mut app, Duration::from_secs(30));
+    for _ in 0..20 {
+        h.frame(&mut app, Default::default());
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(a.exists() && b.exists(), "edited since their exports");
+    let ev = |p: &Path| {
+        let saved = photo_engine::load_sidecar(p).unwrap().unwrap();
+        saved.exposure.params.ev
+    };
+    assert_eq!((ev(&a), ev(&b)), (0.8, 0.9));
     let _ = std::fs::remove_dir_all(&dir);
 }
 

@@ -115,6 +115,7 @@ impl PhotoApp {
                     item.has_sidecar = true;
                     item.is_edited = false;
                 }
+                self.keep_if_changed_since_export(&path, &stack);
                 self.saved_stack = Some(stack);
                 if self.pending_leave.take().is_some() {
                     // What the failure said is no longer so.
@@ -1561,16 +1562,47 @@ impl PhotoApp {
             .is_some_and(|dir| crate::dam::storage::is_in(&dir, path))
     }
 
-    /// One photo at a time: `photo` has been exported, so its library copy has done its job.
-    /// It is marked to go once it is no longer open (see [`Self::sweep_exported_copies`]):
-    /// a phone's photo editor is not where its photos are kept.
-    pub(crate) fn exported_copy(&mut self, photo: &Path) {
+    /// One photo at a time: `photo` has been exported with `stack`, so its library copy has
+    /// done its job. It is marked to go once it is no longer open (see
+    /// [`Self::sweep_exported_copies`]): a phone's photo editor is not where its photos are
+    /// kept. Not if it has been edited since the export began: what the export does not
+    /// show would be lost with the copy.
+    pub(crate) fn exported_copy(&mut self, photo: &Path, stack: &PhotoStack) {
         if !self.single_photo() || !self.is_library_copy(photo) {
             return;
         }
+        let as_exported = if self.loaded_path.as_deref() == Some(photo) {
+            self.committed_stack() == *stack
+        } else {
+            match photo_engine::load_sidecar(photo) {
+                Ok(saved) => saved.is_none_or(|s| s == *stack),
+                Err(_) => false,
+            }
+        };
+        if !as_exported {
+            return;
+        }
         let source = photo_engine::copies::source_file(photo).into_owned();
+        self.exported_stack = Some((source.clone(), stack.clone()));
         if !self.settings.exported_copies.contains(&source) {
             self.settings.exported_copies.push(source);
+            self.save_settings();
+        }
+    }
+
+    /// The open photo has been changed on disk: if it was exported, and this is not what
+    /// was exported, its copy is no longer spare.
+    fn keep_if_changed_since_export(&mut self, photo: &Path, stack: &PhotoStack) {
+        if self.settings.exported_copies.is_empty() {
+            return;
+        }
+        let source = photo_engine::copies::source_file(photo);
+        let as_exported = self
+            .exported_stack
+            .as_ref()
+            .is_some_and(|(p, s)| *p == *source && s == stack);
+        if !as_exported && self.settings.exported_copies.iter().any(|p| *p == *source) {
+            self.settings.exported_copies.retain(|p| *p != *source);
             self.save_settings();
         }
     }
