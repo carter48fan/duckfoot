@@ -870,11 +870,14 @@ fn decode_reader_rawler(raw_source: &RawSource) -> Result<Decoded> {
     let params = RawDecodeParams::default();
     let decoder = rawler::get_decoder(raw_source).map_err(refused)?;
     // A dry run first, which gives the size without allocating for it: not every format
-    // says its size where `dng::largest_image` looks.
-    let size = decoder
-        .raw_image(raw_source, &params, true)
-        .map_err(refused)?;
-    check_pixels(size.width as u64, size.height as u64)?;
+    // says its size where `dng::largest_image` looks. A DNG always does, and rawler has no
+    // dry run for one: it would be decoded twice.
+    if !dng::is_dng(raw_source.buf()) {
+        let size = decoder
+            .raw_image(raw_source, &params, true)
+            .map_err(refused)?;
+        check_pixels(size.width as u64, size.height as u64)?;
+    }
     let mut raw = decoder
         .raw_image(raw_source, &params, false)
         .map_err(refused)?;
@@ -1583,17 +1586,22 @@ mod dng {
         best
     }
 
+    /// A TIFF, or a RAW shaped like one under a magic number of its own.
+    pub fn is_tiff_like(bytes: &[u8]) -> bool {
+        Tiff::any(bytes).is_some()
+    }
+
+    /// Whether rawler reads this as a DNG: the version is in the first IFD.
+    pub fn is_dng(bytes: &[u8]) -> bool {
+        Tiff::new(bytes).is_some_and(|tiff| tiff.first_ifd_has(DNG_VERSION))
+    }
+
     /// Whether any entry of the file's TIFF structure (IFD0's chain, SubIFDs, the EXIF,
     /// GPS and interoperability IFDs) claims more data than the whole file holds. rawler
     /// allocates an entry's values from its count before reading them, so a count of four
     /// billion in a 600-byte file asked it for 13 GB (found by the fuzzer, WP5.1): such a
     /// file is refused before rawler sees it. Only what no file could hold is refused; an
     /// entry merely pointing somewhere odd is left to rawler, as some cameras write them.
-    /// A TIFF, or a RAW shaped like one under a magic number of its own.
-    pub fn is_tiff_like(bytes: &[u8]) -> bool {
-        Tiff::any(bytes).is_some()
-    }
-
     pub fn overclaims(bytes: &[u8]) -> bool {
         if bytes.starts_with(b"\0MRM") {
             return mrw_overclaims(bytes);
@@ -1663,18 +1671,29 @@ mod dng {
     /// like a wild claim that rawler shrugs off: only one this large is refused there.
     const GUESSED_LIMIT: u64 = 1 << 30;
 
+    const DNG_VERSION: u16 = 0xC612;
+
+    /// `MAX_IFD_ENTRIES` in rawler: it reads no more of an IFD than this.
+    const RAWLER_MAX_ENTRIES: usize = 4096;
+
     fn tiff_overclaims(tiff: &Tiff, first: u32) -> bool {
         let bytes = tiff.b;
         let len = bytes.len() as u64;
-        let mut walk = Walk::default();
+        // Only some of rawler's decoders open the maker's note, a DNG's and Panasonic's not
+        // among them. Phones, Leica and Ricoh write DNGs whose notes start with a name
+        // that, read as an IFD, claims wildly.
+        let notes = !tiff.first_ifd_has(DNG_VERSION) && tiff.u16(2) != Some(0x55);
+        let mut entries = 0;
         // Where an IFD is, in which byte order, and whether it is one for sure.
         let mut stack = vec![(first as usize, tiff.le, true)];
         // rawler follows the chain of next-IFD pointers with no limit and no memory of
         // where it has been, so a chain that comes back on itself grows until the process
         // is killed (found by the fuzzer).
         let mut chain = std::collections::HashSet::from([first as usize]);
+        let mut read = std::collections::HashSet::new();
         while let Some((ifd, le, sure)) = stack.pop() {
-            if !walk.seen.insert(ifd) {
+            // The same place in the other byte order is another IFD.
+            if !read.insert((ifd, le)) {
                 continue;
             }
             // rawler reads a SubIFD said to be at 0 as readily as any: the file's header,
@@ -1686,13 +1705,24 @@ mod dng {
             };
             // Only the entries the file has room for: rawler reads on until one is cut
             // short, so those are the ones to check.
-            let n = claimed.min(bytes.len().saturating_sub(ifd + 2) / 12);
-            walk.entries += n;
-            if walk.entries > MAX_ENTRIES || walk.seen.len() > MAX_IFDS_READ {
+            let mut n = claimed.min(bytes.len().saturating_sub(ifd + 2) / 12);
+            if !sure {
+                n = n.min(RAWLER_MAX_ENTRIES);
+            }
+            entries += n;
+            if entries > MAX_ENTRIES || read.len() > MAX_IFDS_READ {
                 // More than any camera writes: not a file to vouch for.
                 return true;
             }
+            // Where rawler will take the next IFD's place from: after the last entry it reads,
+            // which is its limit, or the fifth in a row that it cannot.
+            let mut next_at = Some(ifd + 2 + 12 * claimed.min(RAWLER_MAX_ENTRIES));
+            let mut failed = 0;
             for i in 0..n {
+                if !sure && failed >= 5 {
+                    // rawler has given up on it by here: it is not an IFD.
+                    break;
+                }
                 let e = ifd + 2 + 12 * i;
                 let (Some(t), Some(kind), Some(count)) =
                     (tiff.u16(e), tiff.u16(e + 2), tiff.u32(e + 4))
@@ -1715,32 +1745,47 @@ mod dng {
                 } else {
                     tiff.u32(e + 8).unwrap_or(u32::MAX) as usize
                 };
+                // The same for rawler, to which a type it does not know is bytes.
+                let known = (1..=12).contains(&kind);
+                let claim = if known { claim } else { count as u64 };
+                let place = tiff.u32(e + 8).unwrap_or(u32::MAX);
+                let byte_at = if claim <= 4 { e + 8 } else { place as usize };
+                if claim > 4 && (place == u32::MAX || place as u64 + claim > len) {
+                    failed += 1;
+                    if failed == 5 {
+                        next_at = (place == u32::MAX).then_some(e + 12);
+                    }
+                } else if failed < 5 {
+                    failed = 0;
+                }
                 match t {
                     // SubIFDs, EXIF, GPS, ICC, interoperability, Fuji's: what rawler takes
                     // for an IFD's place depends on the type the file gives it.
-                    SUB_IFDS | 0x8769 | 0x8825 | 0x8773 | 0xA005 | 0xF000 => match kind {
-                        4 | 13 => {
+                    SUB_IFDS | 0x8769 | 0x8825 | 0x8773 | 0xA005 | 0xF000 => {
+                        if !known {
+                            if let Some(b) = bytes.get(byte_at) {
+                                stack.push((*b as usize, le, false));
+                            }
+                        }
+                        if kind == 7 {
+                            stack.push((at, le, false));
+                        }
+                        // 13 is an IFD's place too, to every reader but rawler.
+                        if matches!(kind, 4 | 13) {
                             for sub in 0..count as usize {
                                 let Some(sub) = tiff.u32(at + 4 * sub) else {
                                     break;
                                 };
-                                if walk.seen.len() + stack.len() > MAX_IFDS_READ {
+                                if read.len() + stack.len() > MAX_IFDS_READ {
                                     return true;
                                 }
                                 stack.push((sub as usize, le, sure));
                             }
                         }
-                        7 => stack.push((at, le, false)),
-                        kind if kind > 12 || kind == 0 => {
-                            if let Some(b) = bytes.get(at) {
-                                stack.push((*b as usize, le, false));
-                            }
-                        }
-                        _ => {}
-                    },
+                    }
                     // The maker's note: an IFD after the maker's name, in the byte order it
                     // gives, if it gives one.
-                    0x927C if kind == 7 => {
+                    0x927C if kind == 7 && notes => {
                         let note = bytes.get(at..).unwrap_or_default();
                         let mut skip = match note {
                             n if n.starts_with(b"OLYMPUS") => 12,
@@ -1763,8 +1808,11 @@ mod dng {
                     _ => {}
                 }
             }
-            if let Some(next) = tiff.u32(ifd + 2 + 12 * claimed).filter(|&next| next != 0) {
-                if chain.contains(&ifd) {
+            // And from where it should.
+            let after = ifd + 2 + 12 * claimed;
+            for at in [next_at.filter(|&at| at != after), Some(after)] {
+                let next = at.and_then(|at| tiff.u32(at)).filter(|&next| next != 0);
+                if let Some(next) = next.filter(|_| chain.contains(&ifd)) {
                     if !chain.insert(next as usize) || chain.len() > 64 {
                         return true;
                     }
@@ -1979,6 +2027,15 @@ mod dng {
     }
 
     impl<'a> Tiff<'a> {
+        fn first_ifd_has(&self, tag: u16) -> bool {
+            let Some(ifd) = self.u32(4).map(|at| at as usize) else {
+                return false;
+            };
+            let n = self.u16(ifd).map_or(0, usize::from);
+            let room = self.b.len().saturating_sub(ifd.saturating_add(2)) / 12;
+            (0..n.min(room)).any(|i| self.u16(ifd + 2 + 12 * i) == Some(tag))
+        }
+
         fn new(b: &'a [u8]) -> Option<Self> {
             let le = match b.get(..2)? {
                 b"II" => true,
@@ -2449,6 +2506,14 @@ mod tests {
         put("embedded_jpeg", "tiff-with-preview", &raw);
         put("raster", "small.jpg", &jpeg);
         put("raster", "small.png", &png);
+        // A lossless HEIC with a thumbnail, for the decoder iPhone photos go through.
+        let grey = |x: u32, y: u32| [(x * 4 + y) as u16 % 256, 128, 128];
+        let heic = lc_heif::testdata::Spec {
+            props: vec![lc_heif::testdata::Prop::Nclx(1, 13, 6, true)],
+            thumbnail: Some(&grey),
+            ..lc_heif::testdata::Spec::new(64, 48, &grey)
+        };
+        put("raster", "small.heic", &lc_heif::testdata::build(&heic));
         let mut stack = crate::PhotoStack::default();
         stack.exposure.params.ev = 0.5;
         stack.tone_curve.enabled = true;
@@ -2514,18 +2579,45 @@ mod tests {
         assert!(dng::overclaims(found));
     }
 
-    /// The two the fuzzer kept in `fuzz/seeds/raw`: each took the whole process down for
+    /// A maker's note that opens with a name, as Apple's, Leica's and Ricoh's do in their
+    /// DNGs: read as an IFD it would claim tens of thousands of entries and wild sizes, but
+    /// no DNG reader opens it.
+    #[test]
+    fn a_dngs_named_makers_note_is_not_taken_for_an_ifd() {
+        let file = |version: u16| {
+            let mut b = b"II*\0\x08\0\0\0\x02\0".to_vec();
+            let mut entry = |tag: u16, kind: u16, count: u32, at: u32| {
+                b.extend(tag.to_le_bytes());
+                b.extend(kind.to_le_bytes());
+                b.extend(count.to_le_bytes());
+                b.extend(at.to_le_bytes());
+            };
+            entry(0x927C, 7, 700_000, 38);
+            entry(version, 1, 4, 0x0401);
+            b.extend([0; 4]);
+            b.extend(b"Apple iOS\0\0\x01MM");
+            b.resize(38 + 700_000, 0xFE);
+            b
+        };
+        assert!(!dng::overclaims(&file(0xC612)), "a DNG's is not opened");
+        assert!(dng::is_dng(&file(0xC612)) && !dng::is_dng(&file(0xC613)));
+    }
+
+    /// Those the fuzzer kept in `fuzz/seeds/raw`: each took the whole process down for
     /// want of 6 to 8 GB, from about a hundred bytes. Read for its metadata, too.
     #[test]
     fn the_fuzzers_memory_bombs_are_refused() {
         // A SubIFD tag of no type TIFF has, which rawler reads as an IFD's place.
         let sub: &[u8] = include_bytes!("../../../fuzz/seeds/raw/sub-ifd-of-unknown-type");
         assert!(dng::overclaims(sub));
+        // One whose place is in the entry itself, as a type of eight bytes' would not be.
+        let within: &[u8] = include_bytes!("../../../fuzz/seeds/raw/sub-ifd-in-its-entry");
+        assert!(dng::overclaims(within));
         // A TIFF whose first IFD's place spells `moov`, read as an ISO box with a box of no
         // size in it.
         let boxes: &[u8] = include_bytes!("../../../fuzz/seeds/raw/endless-box");
         assert!(boxes_overclaim(boxes));
-        for bytes in [sub, boxes] {
+        for bytes in [sub, within, boxes] {
             let Err(err) = RawlerBackend.decode_bytes(bytes) else {
                 panic!("decoded");
             };
