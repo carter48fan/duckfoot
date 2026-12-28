@@ -342,23 +342,108 @@ impl RawDecoder for RawlerBackend {
     }
 }
 
-fn decode_source_rawler(source: &RawSource) -> Result<CfaImage> {
+/// Whether a file may be handed to rawler at all, to decode or only for its metadata: what
+/// it says it holds, checked before anything is allocated for it. An allocation that fails
+/// ends the whole app, which no `catch_unwind` stops.
+pub(crate) fn vet_for_rawler(bytes: &[u8]) -> Result<()> {
     // rawler tells formats apart by their bytes, not their names, so a .dng holding an
     // Apple QuickTake's would reach a decoder that sizes its pixels from the header
     // unchecked (found by the fuzzer). Only the families the RAW extensions name go on.
-    if !rawler_family(source.buf()) {
+    if !rawler_family(bytes) {
         bail!("not a RAW format Duckfoot opens");
     }
-    // What the file says it holds, before anything is allocated for it.
-    if source.buf().starts_with(&[0xFF, 0xD8, 0xFF, 0xE1]) && !rawler_may_read_jfif(source.buf()) {
+    if bytes.starts_with(&[0xFF, 0xD8, 0xFF, 0xE1]) && !rawler_may_read_jfif(bytes) {
         bail!("this is a JPEG, not a RAW file");
     }
-    if dng::overclaims(source.buf()) {
+    if dng::overclaims(bytes) || boxes_overclaim(bytes) {
         bail!("this file is damaged: it claims more data than it holds");
     }
-    if let Some((w, h)) = dng::largest_image(source.buf()) {
+    if let Some((w, h)) = dng::largest_image(bytes) {
         check_pixels(w, h)?;
     }
+    Ok(())
+}
+
+/// Whether a file's ISO boxes (Canon's CR3) claim more than the file holds. rawler reads
+/// any file it does not know as boxes before it tries it as a TIFF; a box of no size, or
+/// one running past its parent, sent it round one spot adding to a list until the process
+/// was killed, and its tables are allocated from the count they give (found by the fuzzer).
+fn boxes_overclaim(bytes: &[u8]) -> bool {
+    fn be32(b: &[u8], at: usize) -> Option<u64> {
+        let s = b.get(at..at.checked_add(4)?)?;
+        Some(u32::from_be_bytes(s.try_into().ok()?) as u64)
+    }
+    /// The boxes in `bytes[at..end]`. At the top level a box may run past the end (a copy
+    /// cut short still has its header), and rawler stops at one of no size there.
+    fn walk(bytes: &[u8], mut at: usize, end: usize, top: bool) -> bool {
+        while at < end {
+            let (Some(mut size), Some(kind)) = (be32(bytes, at), bytes.get(at + 4..at + 8)) else {
+                return false;
+            };
+            let mut body = at + 8;
+            if size == 1 {
+                let (Some(hi), Some(lo)) = (be32(bytes, at + 8), be32(bytes, at + 12)) else {
+                    return false;
+                };
+                size = hi << 32 | lo;
+                body += 8;
+            }
+            let children = match kind {
+                b"moov" | b"trak" | b"mdia" | b"minf" | b"stbl" => Some(body),
+                // Version, flags and a count come first.
+                b"stsd" => Some(body + 8),
+                // A picture's fixed fields come first.
+                b"CRAW" => Some(body + 82),
+                // Canon's own box of boxes, by its UUID.
+                b"uuid" => (bytes.get(body..body + 4) == Some(&[0x85, 0xc0, 0xb6, 0x87]))
+                    .then_some(body + 16),
+                _ => None,
+            };
+            let stop = usize::try_from(size).ok().and_then(|s| at.checked_add(s));
+            let stop = match stop {
+                Some(stop) if size >= 8 && stop <= end => stop,
+                _ if top && children.is_none() => return false,
+                _ => return true,
+            };
+            // Tables: a count, then that many entries.
+            let table = match kind {
+                b"stts" => Some((body + 4, 8)),
+                b"stsc" => Some((body + 4, 12)),
+                b"co64" => Some((body + 4, 8)),
+                b"CTMD" => Some((body + 8, 8)),
+                // One size for every sample needs no table, but is still allocated for.
+                b"stsz" => Some((
+                    body + 8,
+                    if be32(bytes, body + 4) == Some(0) {
+                        4
+                    } else {
+                        0
+                    },
+                )),
+                _ => None,
+            };
+            if let Some((count_at, each)) = table {
+                let count = be32(bytes, count_at).unwrap_or(0);
+                let room = (stop as u64).saturating_sub(count_at as u64 + 4);
+                if count * each > room || count > MAX_BOX_SAMPLES {
+                    return true;
+                }
+            }
+            if children.is_some_and(|from| walk(bytes, from, stop, false)) {
+                return true;
+            }
+            at = stop;
+        }
+        false
+    }
+    walk(bytes, 0, bytes.len(), true)
+}
+
+/// More samples than any still photo's track lists (a CR3 burst has a few hundred).
+const MAX_BOX_SAMPLES: u64 = 1_000_000;
+
+fn decode_source_rawler(source: &RawSource) -> Result<CfaImage> {
+    vet_for_rawler(source.buf())?;
     let mut img = decode_reader_rawler(source)?;
     with_dng_opcodes(&mut img, source.buf());
     Ok(with_dng_colour(img, source.buf()))
@@ -781,8 +866,18 @@ fn extract_xyz_to_cam_rawler(raw: &rawler::RawImage) -> [[f32; 3]; 4] {
 }
 
 fn decode_reader_rawler(raw_source: &RawSource) -> Result<Decoded> {
-    let mut raw = rawler::decode(raw_source, &RawDecodeParams::default())
-        .map_err(|e| anyhow!("not a supported RAW file (rawler): {e:?}"))?;
+    let refused = |e| anyhow!("not a supported RAW file (rawler): {e:?}");
+    let params = RawDecodeParams::default();
+    let decoder = rawler::get_decoder(raw_source).map_err(refused)?;
+    // A dry run first, which gives the size without allocating for it: not every format
+    // says its size where `dng::largest_image` looks.
+    let size = decoder
+        .raw_image(raw_source, &params, true)
+        .map_err(refused)?;
+    check_pixels(size.width as u64, size.height as u64)?;
+    let mut raw = decoder
+        .raw_image(raw_source, &params, false)
+        .map_err(refused)?;
 
     let raw_orientation = tiff_orientation(raw_source.buf())
         .or_else(|| {
@@ -1503,6 +1598,21 @@ mod dng {
         if bytes.starts_with(b"\0MRM") {
             return mrw_overclaims(bytes);
         }
+        if bytes.starts_with(b"FUJIFILMCCD-RAW") {
+            // A TIFF in the preview's EXIF, 12 bytes into it, and another of Fuji's own.
+            let part = |at: usize, skip: usize| {
+                let offset = u32::from_be_bytes(bytes.get(at..at + 4)?.try_into().ok()?);
+                bytes.get((offset as usize).checked_add(skip)?..)
+            };
+            return [part(84, 12), part(100, 0)]
+                .into_iter()
+                .flatten()
+                .any(whole_tiff_overclaims);
+        }
+        whole_tiff_overclaims(bytes)
+    }
+
+    fn whole_tiff_overclaims(bytes: &[u8]) -> bool {
         let Some(tiff) = Tiff::any(bytes) else {
             return false;
         };
@@ -1548,27 +1658,37 @@ mod dng {
         tiff_overclaims(&Tiff { b, le: false }, 8)
     }
 
+    /// Past any allocation worth worrying about. Some IFDs are only guesses (a maker's note,
+    /// an ICC profile rawler reads as if it were one), where a camera's own bytes can look
+    /// like a wild claim that rawler shrugs off: only one this large is refused there.
+    const GUESSED_LIMIT: u64 = 1 << 30;
+
     fn tiff_overclaims(tiff: &Tiff, first: u32) -> bool {
         let bytes = tiff.b;
         let len = bytes.len() as u64;
         let mut walk = Walk::default();
-        let mut stack = vec![(first as usize, 0u32)];
+        // Where an IFD is, in which byte order, and whether it is one for sure.
+        let mut stack = vec![(first as usize, tiff.le, true)];
         // rawler follows the chain of next-IFD pointers with no limit and no memory of
         // where it has been, so a chain that comes back on itself grows until the process
         // is killed (found by the fuzzer).
         let mut chain = std::collections::HashSet::from([first as usize]);
-        while let Some((ifd, depth)) = stack.pop() {
-            if ifd == 0 || depth > 8 || walk.seen.len() >= MAX_IFDS || !walk.seen.insert(ifd) {
+        while let Some((ifd, le, sure)) = stack.pop() {
+            if !walk.seen.insert(ifd) {
                 continue;
             }
-            let Some(n) = tiff.u16(ifd).map(usize::from) else {
+            // rawler reads a SubIFD said to be at 0 as readily as any: the file's header,
+            // taken for entries.
+            let sure = sure && ifd != 0;
+            let tiff = &Tiff { b: bytes, le };
+            let Some(claimed) = tiff.u16(ifd).map(usize::from) else {
                 continue;
             };
             // Only the entries the file has room for: rawler reads on until one is cut
             // short, so those are the ones to check.
-            let n = n.min(bytes.len().saturating_sub(ifd + 2) / 12);
+            let n = claimed.min(bytes.len().saturating_sub(ifd + 2) / 12);
             walk.entries += n;
-            if walk.entries > MAX_ENTRIES {
+            if walk.entries > MAX_ENTRIES || walk.seen.len() > MAX_IFDS_READ {
                 // More than any camera writes: not a file to vouch for.
                 return true;
             }
@@ -1585,31 +1705,71 @@ mod dng {
                     5 | 10 | 12 | 16..=18 => 8,
                     _ => 1,
                 };
-                if size * count as u64 > len {
+                let claim = size * count as u64;
+                if claim > if sure { len } else { len.max(GUESSED_LIMIT) } {
                     return true;
                 }
+                // Where its values are: in the entry itself if they fit.
+                let at = if claim <= 4 {
+                    e + 8
+                } else {
+                    tiff.u32(e + 8).unwrap_or(u32::MAX) as usize
+                };
                 match t {
-                    SUB_IFDS => {
-                        for sub in tiff.values(e, kind, count as usize).unwrap_or_default() {
-                            if (1.0..=u32::MAX as f64).contains(&sub) {
-                                stack.push((sub as usize, depth + 1));
+                    // SubIFDs, EXIF, GPS, ICC, interoperability, Fuji's: what rawler takes
+                    // for an IFD's place depends on the type the file gives it.
+                    SUB_IFDS | 0x8769 | 0x8825 | 0x8773 | 0xA005 | 0xF000 => match kind {
+                        4 | 13 => {
+                            for sub in 0..count as usize {
+                                let Some(sub) = tiff.u32(at + 4 * sub) else {
+                                    break;
+                                };
+                                if walk.seen.len() + stack.len() > MAX_IFDS_READ {
+                                    return true;
+                                }
+                                stack.push((sub as usize, le, sure));
                             }
                         }
-                    }
-                    // EXIF, GPS, interoperability: one offset each.
-                    0x8769 | 0x8825 | 0xA005 => {
-                        if let Some(at) = tiff.u32(e + 8) {
-                            stack.push((at as usize, depth + 1));
+                        7 => stack.push((at, le, false)),
+                        kind if kind > 12 || kind == 0 => {
+                            if let Some(b) = bytes.get(at) {
+                                stack.push((*b as usize, le, false));
+                            }
                         }
+                        _ => {}
+                    },
+                    // The maker's note: an IFD after the maker's name, in the byte order it
+                    // gives, if it gives one.
+                    0x927C if kind == 7 => {
+                        let note = bytes.get(at..).unwrap_or_default();
+                        let mut skip = match note {
+                            n if n.starts_with(b"OLYMPUS") => 12,
+                            n if n.starts_with(b"OLYMP") => 8,
+                            n if n.starts_with(b"OM SYSTEM") => 16,
+                            n if n.starts_with(b"EPSON") || n.starts_with(b"PENTAX") => 8,
+                            n if n.starts_with(b"FUJIFILM") => 12,
+                            n if n.starts_with(b"SONY DSC ") => 12,
+                            n if n.starts_with(b"AOC\0") => 4,
+                            n if n.starts_with(b"Nikon\0\x02") => 10,
+                            _ => 0,
+                        };
+                        let mut le = le;
+                        if let Some(order @ (b"II" | b"MM")) = note.get(skip..skip + 2) {
+                            le = order == b"II";
+                            skip += if note.starts_with(b"Nikon") { 8 } else { 2 };
+                        }
+                        stack.push((at + skip, le, false));
                     }
                     _ => {}
                 }
             }
-            if let Some(next) = tiff.u32(ifd + 2 + 12 * n).filter(|&next| next != 0) {
-                if chain.contains(&ifd) && (!chain.insert(next as usize) || chain.len() > 64) {
-                    return true;
+            if let Some(next) = tiff.u32(ifd + 2 + 12 * claimed).filter(|&next| next != 0) {
+                if chain.contains(&ifd) {
+                    if !chain.insert(next as usize) || chain.len() > 64 {
+                        return true;
+                    }
+                    stack.push((next as usize, le, sure));
                 }
-                stack.push((next as usize, depth + 1));
             }
         }
         false
@@ -1802,6 +1962,8 @@ mod dng {
     /// handful of IFDs of a few dozen entries), well short of a hostile file's millions.
     const MAX_IFDS: usize = 64;
     const MAX_ENTRIES: usize = 20_000;
+    /// The most IFDs a file rawler is to read may have, its makers' notes included.
+    const MAX_IFDS_READ: usize = 256;
 
     /// Where a search has been.
     #[derive(Default)]
@@ -2350,6 +2512,68 @@ mod tests {
             0x37, 0xff, 0xbe, 0xd1, 0x00,
         ];
         assert!(dng::overclaims(found));
+    }
+
+    /// The two the fuzzer kept in `fuzz/seeds/raw`: each took the whole process down for
+    /// want of 6 to 8 GB, from about a hundred bytes. Read for its metadata, too.
+    #[test]
+    fn the_fuzzers_memory_bombs_are_refused() {
+        // A SubIFD tag of no type TIFF has, which rawler reads as an IFD's place.
+        let sub: &[u8] = include_bytes!("../../../fuzz/seeds/raw/sub-ifd-of-unknown-type");
+        assert!(dng::overclaims(sub));
+        // A TIFF whose first IFD's place spells `moov`, read as an ISO box with a box of no
+        // size in it.
+        let boxes: &[u8] = include_bytes!("../../../fuzz/seeds/raw/endless-box");
+        assert!(boxes_overclaim(boxes));
+        for bytes in [sub, boxes] {
+            let Err(err) = RawlerBackend.decode_bytes(bytes) else {
+                panic!("decoded");
+            };
+            assert!(format!("{err:#}").contains("damaged"), "{err:#}");
+            assert!(vet_for_rawler(bytes).is_err());
+        }
+    }
+
+    /// Boxes as a CR3 has them pass, even cut short in the picture data; a table that
+    /// claims more entries than its box holds, or a box that outruns its parent, does not.
+    #[test]
+    fn iso_boxes_are_checked_against_the_file() {
+        fn bx(kind: &[u8; 4], body: &[u8]) -> Vec<u8> {
+            let mut b = (body.len() as u32 + 8).to_be_bytes().to_vec();
+            b.extend_from_slice(kind);
+            b.extend_from_slice(body);
+            b
+        }
+        let stts = |count: u32| {
+            let mut body = vec![0; 4];
+            body.extend_from_slice(&count.to_be_bytes());
+            body.extend_from_slice(&[0; 16]);
+            bx(b"stts", &body)
+        };
+        let file = |stts: &[u8]| {
+            let stbl = bx(b"stbl", stts);
+            let trak = bx(b"trak", &bx(b"mdia", &bx(b"minf", &stbl)));
+            let mut uuid = vec![0x85, 0xc0, 0xb6, 0x87];
+            uuid.extend_from_slice(&[0; 12]);
+            uuid.extend_from_slice(&bx(b"CNCV", b"CanonCR3"));
+            let mut moov = bx(b"uuid", &uuid);
+            moov.extend_from_slice(&trak);
+            let mut f = bx(b"ftyp", b"crx \0\0\0\x01crx isom");
+            f.extend_from_slice(&bx(b"moov", &moov));
+            f.extend_from_slice(&bx(b"mdat", &[0; 4000]));
+            f
+        };
+        let good = file(&stts(2));
+        assert!(!boxes_overclaim(&good));
+        assert!(!boxes_overclaim(&good[..good.len() - 1000]), "cut short");
+        assert!(boxes_overclaim(&file(&stts(3))));
+        assert!(boxes_overclaim(&file(&stts(u32::MAX))));
+        let mut outrun = stts(2);
+        outrun[3] += 1;
+        assert!(boxes_overclaim(&file(&outrun)));
+        let mut empty = stts(2);
+        empty[..4].fill(0);
+        assert!(boxes_overclaim(&file(&empty)));
     }
 
     #[test]

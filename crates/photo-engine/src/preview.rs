@@ -174,7 +174,9 @@ pub fn decode_jpeg_scaled(jpeg: &[u8], want: u32) -> Option<(u32, u32, Vec<u8>)>
     decoder.read_info().ok()?;
     let info = decoder.info()?;
     let (w, h) = (info.width as u32, info.height as u32);
-    if w == 0 || h == 0 {
+    // Before the decode allocates: a progressive JPEG keeps every coefficient at full size,
+    // whatever size is asked for, so two kilobytes claiming 65,500 × 65,500 took 25 GB.
+    if w == 0 || h == 0 || crate::decode::check_pixels(w as u64, h as u64).is_err() {
         return None;
     }
     // Ask for the size that makes the long side `want`; the decoder rounds up to the
@@ -268,6 +270,21 @@ mod tests {
         t.extend_from_slice(&[1, 0x11, 0]);
         t.extend(std::iter::repeat_n(0x5A, 4000));
         t
+    }
+
+    /// A small JPEG whose header is changed to claim the largest size a JPEG can.
+    #[test]
+    fn a_preview_claiming_a_huge_size_is_not_decoded() {
+        let mut jpeg = Vec::new();
+        image::codecs::jpeg::JpegEncoder::new(&mut jpeg)
+            .encode(&[120u8; 16 * 8 * 3], 16, 8, image::ExtendedColorType::Rgb8)
+            .unwrap();
+        assert!(decode_jpeg_scaled(&jpeg, 64).is_some());
+        let sof = jpeg.windows(2).position(|w| w == [0xFF, 0xC0]).unwrap();
+        // Marker, length and precision, then height and width; and as progressive.
+        jpeg[sof + 1] = 0xC2;
+        jpeg[sof + 5..sof + 9].copy_from_slice(&[0xFF, 0xDC, 0xFF, 0xDC]);
+        assert!(decode_jpeg_scaled(&jpeg, 64).is_none());
     }
 
     #[test]

@@ -207,6 +207,7 @@ pub fn read_raw_info(path: &Path) -> Option<PhotoInfo> {
 fn raw_info(path: &Path) -> Option<PhotoInfo> {
     use rawler::decoders::RawDecodeParams;
     let source = rawler::rawsource::RawSource::new(path).ok()?;
+    crate::decode::vet_for_rawler(source.buf()).ok()?;
     let decoder = rawler::get_decoder(&source).ok()?;
     let meta = decoder
         .raw_metadata(&source, &RawDecodeParams::default())
