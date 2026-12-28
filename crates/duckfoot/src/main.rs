@@ -10,7 +10,33 @@ use std::path::PathBuf;
 /// after it.
 const KEPT_LOGS: usize = 10;
 
+const USAGE: &str = "Usage: duckfoot [PHOTO OR FOLDER]...
+
+Opens the app, with the photos given on the shelf.
+
+  -h, --help       Show this and exit
+  -V, --version    Show the version and exit
+";
+
+/// What `--help` or `--version` asks to be printed. Alone only: a file may be called
+/// anything, and `duckfoot ./--help` still opens one.
+fn printed(args: &[std::ffi::OsString]) -> Option<String> {
+    match args {
+        [one] if one == "--version" || one == "-V" => {
+            Some(format!("duckfoot {}\n", photo_app::VERSION))
+        }
+        [one] if one == "--help" || one == "-h" => Some(USAGE.into()),
+        _ => None,
+    }
+}
+
 fn main() -> anyhow::Result<()> {
+    let args: Vec<_> = std::env::args_os().skip(1).collect();
+    if let Some(text) = printed(&args) {
+        // Not `print!`, which panics if nobody is listening.
+        let _ = std::io::stdout().write_all(text.as_bytes());
+        return Ok(());
+    }
     let log_path = start_logging();
 
     // A panic's message goes to the log file too, not only to a terminal nobody opened.
@@ -36,7 +62,7 @@ fn main() -> anyhow::Result<()> {
             fatal: None,
             // Every argument (a file manager's %F passes several), and paths that are
             // not UTF-8 too.
-            pending_open: std::env::args_os().skip(1).map(Into::into).collect(),
+            pending_open: args.into_iter().map(Into::into).collect(),
             platform: Box::new(photo_app::platform::default_platform),
         },
     )
@@ -122,5 +148,21 @@ impl Write for Trail {
 
     fn flush(&mut self) -> std::io::Result<()> {
         std::io::stderr().flush()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn help_and_version_are_printed_and_photos_are_not() {
+        let args = |a: &[&str]| a.iter().map(Into::into).collect::<Vec<_>>();
+        assert!(printed(&args(&["--version"]))
+            .unwrap()
+            .contains(photo_app::VERSION));
+        assert!(printed(&args(&["-h"])).unwrap().contains("Usage"));
+        assert_eq!(printed(&args(&[])), None);
+        assert_eq!(printed(&args(&["a.jpg", "--help"])), None);
     }
 }

@@ -44,7 +44,7 @@ pub fn build_jobs(request: BuildRequest) -> Built {
     // The photos' own files are taken, whatever is said about replacing what is there.
     let mut claimed: HashSet<PathBuf> = paths
         .iter()
-        .map(|p| photo_engine::copies::source_file(p).into_owned())
+        .map(|p| super::renamer::claim(&photo_engine::copies::source_file(p)))
         .collect();
 
     for (seq_idx, src_path) in paths.iter().enumerate() {

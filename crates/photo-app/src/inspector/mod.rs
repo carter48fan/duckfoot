@@ -99,7 +99,7 @@ impl PhotoApp {
                                 self.customize_body(ui);
                             } else if !loaded {
                                 ui.add_space(8.0);
-                                ui.label(theme::dim("Open a RAW to see its pipeline.").size(12.0));
+                                ui.label(theme::dim("Open a photo to edit it here.").size(12.0));
                             } else {
                                 match self.tool {
                                     Tool::Edit => self.pipeline_body(ui),

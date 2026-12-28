@@ -1097,13 +1097,20 @@ impl PhotoApp {
             FontId::proportional(12.5),
             theme::TEXT_DIM,
         );
-        painter.text(
-            c + vec2(0.0, 40.0),
-            Align2::CENTER_CENTER,
-            "ARW · CR2 · CR3 · NEF · RAF · ORF · RW2 · DNG · and more",
+        let formats = if cfg!(feature = "heif") {
+            "RAW from most cameras · JPEG · HEIC · PNG · TIFF · WebP"
+        } else {
+            "RAW from most cameras · JPEG · PNG · TIFF · WebP"
+        };
+        let mut job = egui::text::LayoutJob::simple(
+            formats.into(),
             FontId::monospace(10.5),
             theme::TEXT_FAINT,
+            zone.width() - 24.0,
         );
+        job.halign = egui::Align::Center;
+        let galley = painter.layout_job(job);
+        painter.galley(c + vec2(0.0, 33.0), galley, theme::TEXT_FAINT);
         if let Some(err) = &self.error {
             let galley = painter.layout(
                 err.clone(),

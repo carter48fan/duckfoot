@@ -31,9 +31,11 @@ pub const TEXT_HI: Color32 = Color32::from_rgb(0xff, 0xff, 0xff);
 pub const TEXT: Color32 = Color32::from_rgb(0xe5, 0xe5, 0xe5);
 /// Secondary readouts and labels.
 pub const TEXT_DIM: Color32 = Color32::from_rgb(0x99, 0x99, 0x99);
-/// Disabled, or not yet applied (redo steps). 4.6:1 on black: faint, but still legible
-/// text (WCAG AA), where #555 at 2.8:1 was not.
-pub const TEXT_FAINT: Color32 = Color32::from_rgb(0x76, 0x76, 0x76);
+/// Disabled, or not yet applied (redo steps). 4.7:1 on the lightest panel it is written on:
+/// faint, but still legible text (WCAG AA).
+pub const TEXT_FAINT: Color32 = Color32::from_rgb(0x80, 0x80, 0x80);
+/// The outline of a button or chip that can be pressed; one that cannot has [`BORDER`]'s.
+pub const OUTLINE: Color32 = Color32::from_rgb(0x44, 0x44, 0x44);
 
 /// Calibrated amber: selection, the active module, the one primary action.
 pub const ACCENT: Color32 = Color32::from_rgb(0xf5, 0x9e, 0x0b);

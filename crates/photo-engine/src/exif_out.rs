@@ -141,7 +141,7 @@ pub(crate) fn fields(
         }
         if let Some(fnum) = info.f_number.filter(|v| *v > 0.0) {
             f.exif
-                .push((33437, Value::Rational(vec![rational(fnum as f64, 10)])));
+                .push((33437, Value::Rational(vec![rational(fnum as f64, 100)])));
         }
         if let Some(iso) = info.iso.filter(|v| *v > 0) {
             f.exif
@@ -153,7 +153,7 @@ pub(crate) fn fields(
         }
         if let Some(mm) = info.focal_length.filter(|v| *v > 0.0) {
             f.exif
-                .push((37386, Value::Rational(vec![rational(mm as f64, 10)])));
+                .push((37386, Value::Rational(vec![rational(mm as f64, 100)])));
         }
         if let Some(lens) = info.lens.as_deref().filter(|s| !s.trim().is_empty()) {
             f.exif.push((42036, text(lens)));
