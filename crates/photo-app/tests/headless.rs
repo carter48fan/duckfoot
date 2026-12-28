@@ -4035,3 +4035,55 @@ fn marks_from_another_app_survive_being_opened_and_edited() {
     assert_eq!(now.color_label.as_deref(), Some("green"));
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Edits that cannot be written keep their photo open, whatever would have closed it, until
+/// the user says to go on without them; and even then undo finds them again.
+#[test]
+fn a_photo_whose_edits_cannot_be_saved_is_not_left_silently() {
+    let dir = scratch_dir("nosave");
+    let (a, b) = (dir.join("a.dng"), dir.join("b.dng"));
+    write_dng(&a, 320, 214);
+    write_dng(&b, 320, 214);
+    // A folder where the sidecar goes: the write fails, for root too.
+    let block = photo_engine::sidecar_path(&a);
+    std::fs::create_dir_all(block.join("x")).unwrap();
+    let h = Headless::new();
+    let mut app = quiet_app(&h);
+    h.frame(&mut app, Default::default());
+    app.add_to_shelf(&h.gpu(), vec![a.clone(), b.clone()]);
+    h.settle(&mut app, Duration::from_secs(30));
+    app.edit(|s| s.exposure.params.ev = 1.5);
+
+    app.open_path(&h.gpu(), b.clone());
+    h.settle(&mut app, Duration::from_secs(30));
+    assert_eq!(app.loaded_path(), Some(a.as_path()), "stayed put");
+    assert!(app.error().unwrap().contains("Could not save"));
+    assert_eq!(app.stack().exposure.params.ev, 1.5);
+    app.clear_shelf();
+    app.remove_from_shelf(std::slice::from_ref(&a));
+    app.make_virtual_copy(&h.gpu(), &a);
+    assert_eq!(app.shelf.len(), 2, "nothing was taken off or copied");
+    assert!(!app.shutdown(), "nor may the window close");
+
+    // On without them.
+    app.open_path(&h.gpu(), b.clone());
+    app.press_notice_for_tests();
+    h.settle(&mut app, Duration::from_secs(30));
+    assert_eq!(app.loaded_path(), Some(b.as_path()));
+    assert_eq!(app.error(), None);
+    // Back again: undo reaches them, and once the folder is clear they save.
+    app.open_path(&h.gpu(), a.clone());
+    h.settle(&mut app, Duration::from_secs(30));
+    assert_eq!(app.stack().exposure.params.ev, 0.0);
+    app.undo();
+    assert_eq!(app.stack().exposure.params.ev, 1.5);
+    app.open_path(&h.gpu(), b.clone());
+    assert_eq!(app.loaded_path(), Some(a.as_path()));
+    std::fs::remove_dir_all(&block).unwrap();
+    app.open_path(&h.gpu(), b.clone());
+    assert_eq!(app.loaded_path(), Some(b.as_path()));
+    assert_eq!(app.error(), None);
+    let saved = photo_engine::load_sidecar(&a).unwrap().unwrap();
+    assert_eq!(saved.exposure.params.ev, 1.5);
+    let _ = std::fs::remove_dir_all(&dir);
+}

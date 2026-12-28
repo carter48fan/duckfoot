@@ -36,6 +36,40 @@ impl PhotoApp {
         self.write_open_sidecar()
     }
 
+    /// Saves the open photo on the way to doing `leave`, which closes it. False if its
+    /// edits could not be written: the photo then stays open with them, the error saying
+    /// why, and its button does `leave` without them ([`Self::leave_unsaved`]).
+    fn may_leave(&mut self, leave: Leave) -> bool {
+        if self.flush() {
+            return true;
+        }
+        self.pending_leave = Some(leave);
+        false
+    }
+
+    /// Leave the open photo without its unsaved edits, as asked when they could not be
+    /// written. They go into its history, so coming back to it in this session and
+    /// pressing undo still finds them.
+    pub fn leave_unsaved(&mut self) {
+        let Some(leave) = self.pending_leave.take() else {
+            return;
+        };
+        self.cancel_crop();
+        self.history.checkpoint(&self.stack);
+        self.stack = self
+            .saved_stack
+            .clone()
+            .unwrap_or_else(|| self.baseline.clone());
+        self.needs_render = true;
+        self.error = None;
+        match leave {
+            Leave::Open(path) => self.pending_open = Some(path),
+            Leave::OpenAlone(path) => self.pending_alone = Some(path),
+            Leave::ClearShelf => self.clear_shelf(),
+            Leave::Remove(paths) => self.remove_from_shelf(&paths),
+        }
+    }
+
     /// The stack as it stands outside any gesture still in progress: a crop being framed
     /// is not part of it until it is applied.
     pub(crate) fn committed_stack(&self) -> PhotoStack {
@@ -82,6 +116,10 @@ impl PhotoApp {
                     item.is_edited = false;
                 }
                 self.saved_stack = Some(stack);
+                if self.pending_leave.take().is_some() {
+                    // What the failure said is no longer so.
+                    self.error = None;
+                }
                 true
             }
             Err(e) => {
@@ -547,8 +585,9 @@ impl PhotoApp {
     /// A virtual copy of `of` (W-05): its edits and marks as they stand, with a history of
     /// its own, shelved after it and its other copies, and opened.
     pub fn make_virtual_copy(&mut self, gpu: &Gpu, of: &std::path::Path) {
-        if self.loaded_path.as_deref() == Some(of) {
-            self.flush();
+        // A copy of edits that are not on disk would be a copy of something else.
+        if self.loaded_path.as_deref() == Some(of) && !self.flush() {
+            return;
         }
         let copy = photo_engine::copies::next_copy(of, |p| self.shelf.contains(p));
         let (stack, metadata) = match photo_engine::load_sidecar_full(of) {
@@ -785,7 +824,9 @@ impl PhotoApp {
     pub fn open_alone(&mut self, gpu: &Gpu, path: PathBuf) {
         if self.loaded_path.as_ref() != Some(&path) {
             self.cancel_crop();
-            self.flush();
+            if !self.may_leave(Leave::OpenAlone(path.clone())) {
+                return;
+            }
         }
         self.take_off_shelf(|p| *p != path);
         self.removed_from_shelf.clear();
@@ -830,7 +871,9 @@ impl PhotoApp {
             // An unapplied crop is never saved, and a slider or crop drag in progress
             // belongs to the photo it started on.
             self.cancel_crop();
-            self.flush();
+            if !self.may_leave(Leave::Open(path.clone())) {
+                return;
+            }
             self.begin_editing(&path);
         }
         self.open_generation += 1;
@@ -865,6 +908,7 @@ impl PhotoApp {
     pub(crate) fn begin_editing(&mut self, path: &Path) {
         self.await_metadata_writes(Some(path));
         self.error = None;
+        self.pending_leave = None;
         // A mask belongs to the photo it was drawn on.
         self.selected_mask = None;
         self.mask_drag = None;
@@ -1123,7 +1167,10 @@ impl PhotoApp {
                     purpose,
                     found,
                     cancelled,
+                    epoch,
                 } => {
+                    let cancelled =
+                        cancelled || epoch.is_some_and(|e| e != self.loader.scan_epoch());
                     if purpose != loader::ScanFor::Watch {
                         self.reads = self.reads.saturating_sub(1);
                         if self.reads == 0 {
@@ -1402,8 +1449,8 @@ impl PhotoApp {
         if self.shelf.is_empty() {
             return;
         }
-        if self.loaded_path.is_some() {
-            self.flush();
+        if !self.may_leave(Leave::ClearShelf) {
+            return;
         }
         let count = self.shelf.len();
         let removed = self.take_off_shelf(|_| true);
@@ -1425,7 +1472,9 @@ impl PhotoApp {
         // The open photo's place goes to the next one shown that stays, or else the one
         // before it.
         let successor = if open_removed {
-            self.flush();
+            if !self.may_leave(Leave::Remove(paths.to_vec())) {
+                return;
+            }
             let order = self.displayed_indices();
             let open = order
                 .iter()

@@ -510,6 +510,17 @@ pub(crate) enum NoticeAction {
     TourAgain,
     /// Draw an edit saved before the current colour math with it.
     UpdateRendering,
+    /// Go on without edits that could not be saved.
+    LeaveUnsaved,
+}
+
+/// What closes the open photo, held back while its edits cannot be saved.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Leave {
+    Open(PathBuf),
+    OpenAlone(PathBuf),
+    ClearShelf,
+    Remove(Vec<PathBuf>),
 }
 
 impl NoticeAction {
@@ -520,6 +531,7 @@ impl NoticeAction {
             NoticeAction::CancelScan => "cancel",
             NoticeAction::TourAgain => "next launch",
             NoticeAction::UpdateRendering => "update",
+            NoticeAction::LeaveUnsaved => "leave without saving",
             _ => "undo",
         }
     }
@@ -889,6 +901,10 @@ pub struct PhotoApp {
     /// The photo to open in place of one just taken off the shelf, which happens where
     /// there is no `Gpu` to open it with.
     pending_open: Option<PathBuf>,
+    /// The same, for the one photo of a phone.
+    pending_alone: Option<PathBuf>,
+    /// What was asked for that closes the open photo, whose edits could not be saved.
+    pending_leave: Option<Leave>,
     /// The photo expected next, being made ready while this one is looked at.
     prefetch: Option<(PathBuf, Prefetch)>,
     /// The way the last step went (+1 or -1): the side the next photo is expected on.
@@ -1134,6 +1150,8 @@ impl PhotoApp {
             pending_step: None,
             quiet_library_delete: false,
             pending_open: None,
+            pending_alone: None,
+            pending_leave: None,
             prefetch: None,
             step_dir: 1,
             layout: compact::Layout::Desktop,
@@ -1670,12 +1688,25 @@ impl PhotoApp {
         &mut self.settings
     }
 
-    /// Press the notice's button, for tests.
+    /// Press the button beside the error, or else the notice's, for tests.
     #[doc(hidden)]
     pub fn press_notice_for_tests(&mut self) {
-        if let Some((_, Some(action), _)) = self.live_notice() {
+        if let Some(action) = self.error_action() {
+            self.run_notice_action(action);
+        } else if let Some((_, Some(action), _)) = self.live_notice() {
             self.run_notice_action(action);
         }
+    }
+
+    /// What the button beside the error does, if it has one.
+    pub(crate) fn error_action(&self) -> Option<NoticeAction> {
+        (self.error.is_some() && self.pending_leave.is_some()).then_some(NoticeAction::LeaveUnsaved)
+    }
+
+    /// Put the error away. Whatever it held back is not done.
+    pub(crate) fn dismiss_error(&mut self) {
+        self.error = None;
+        self.pending_leave = None;
     }
 
     pub(crate) fn run_notice_action(&mut self, action: NoticeAction) {
@@ -1685,6 +1716,7 @@ impl PhotoApp {
             NoticeAction::DeleteSnapshot => self.undo_delete_snapshot(),
             NoticeAction::CancelScan => self.cancel_reading(),
             NoticeAction::UpdateRendering => self.update_rendering(),
+            NoticeAction::LeaveUnsaved => self.leave_unsaved(),
             NoticeAction::TourAgain => {
                 self.settings.tour_again = true;
                 self.save_settings();
@@ -1997,6 +2029,9 @@ impl PhotoApp {
         }
         if let Some(path) = self.pending_open.take() {
             self.open_path(gpu, path);
+        }
+        if let Some(path) = self.pending_alone.take() {
+            self.open_alone(gpu, path);
         }
         self.was_dragging = ctx.dragged_id().is_some();
         if !self.was_dragging && self.stack_before_drag != self.stack {

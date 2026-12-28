@@ -79,6 +79,9 @@ pub enum Done {
         found: Vec<(PathBuf, Vec<PathBuf>)>,
         /// Stopped by a cancel: `found` is empty and nothing is to be shelved.
         cancelled: bool,
+        /// The [`Loader::scan_epoch`] it was asked in, if it may be cancelled: a cancel
+        /// can come once the read is through and before its answer is taken.
+        epoch: Option<u64>,
     },
     /// A [`FileJob::Metadata`] done: the marks now on disk, or why they are not.
     Metadata {
@@ -275,6 +278,7 @@ impl FileJob {
                 purpose,
                 found: Vec::new(),
                 cancelled: true,
+                epoch: None,
             },
             // What is there still is, as far as it can be read.
             Err(Err(dir)) => Done::Library {
@@ -329,6 +333,7 @@ fn run_file_job(job: FileJob, scan: &ScanProgress) -> Done {
                 });
             Done::Scanned {
                 cancelled: found.is_none(),
+                epoch,
                 found: found.unwrap_or_default(),
                 folder,
                 purpose,

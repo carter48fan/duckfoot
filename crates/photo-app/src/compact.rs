@@ -2409,6 +2409,7 @@ impl PhotoApp {
     fn compact_status(&mut self, ui: &mut egui::Ui) {
         let mut action = None;
         let (text, colour) = if let Some(err) = &self.error {
+            action = self.error_action();
             (err.clone(), theme::DANGER)
         } else if let Export::Writing { path, .. } = &self.export {
             (format!("writing {}", file_name(path)), theme::ACCENT)
