@@ -36,12 +36,24 @@ macro_rules! module_table {
                 })
             }
 
-            /// Its on/off switch, if it has one. Scope and geometry do not: there is no
+            /// Whether it can be switched off. Scope and geometry cannot: there is no
             /// meaningful "off" for either.
-            pub(crate) fn enabled_mut(self, stack: &mut PhotoStack) -> Option<&mut bool> {
+            pub(crate) fn has_switch(self) -> bool {
+                !matches!(self, Self::Scope | Self::Geometry)
+            }
+
+            /// Switch it on or off, if it has a switch. The curve's is for all four of its
+            /// channels: the red, green and blue ones go on only if they do anything.
+            pub(crate) fn set_on(self, stack: &mut PhotoStack, on: bool) {
+                #[allow(unreachable_patterns)]
                 match self {
-                    Self::Scope | Self::Geometry => None,
-                    $(Self::$id => Some(&mut stack.$field.enabled),)*
+                    Self::Scope | Self::Geometry => {}
+                    Self::ToneCurve => {
+                        stack.tone_curve.enabled = on;
+                        stack.rgb_curves.enabled =
+                            on && stack.rgb_curves.params != Default::default();
+                    }
+                    $(Self::$id => stack.$field.enabled = on,)*
                 }
             }
 
@@ -260,13 +272,27 @@ mod tests {
         assert_eq!(PIPELINE_FIELDS.len(), PIPELINE_MODULES.len());
     }
 
+    /// The curve's switch is for its red, green and blue channels too.
+    #[test]
+    fn the_curve_switches_all_its_channels() {
+        let mut s = PhotoStack::default();
+        InspectorSectionId::ToneCurve.set_on(&mut s, true);
+        assert!(!s.rgb_curves.enabled, "nothing in them to switch on");
+        s.rgb_curves.params.red[0].y = 0.2;
+        InspectorSectionId::ToneCurve.set_on(&mut s, true);
+        assert!(s.rgb_curves.enabled);
+        InspectorSectionId::ToneCurve.set_on(&mut s, false);
+        assert!(!InspectorSectionId::ToneCurve.is_on(&s));
+    }
+
     /// History names a change to every module, which is what went missing before.
     #[test]
     fn history_names_a_change_to_any_module() {
         let base = PhotoStack::default();
         for &id in PIPELINE_MODULES {
             let mut on = base.clone();
-            *id.enabled_mut(&mut on).unwrap() ^= true;
+            assert!(id.has_switch());
+            id.set_on(&mut on, !id.is_on(&base));
             let described = describe_change(&base, &on);
             assert!(
                 described.starts_with(id.title()),

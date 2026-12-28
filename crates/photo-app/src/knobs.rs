@@ -38,9 +38,7 @@ impl Knob {
     pub fn set(&self, id: InspectorSectionId, stack: &mut PhotoStack, white: &WhiteScale, v: f32) {
         let (lo, hi) = self.range(stack);
         (self.set)(stack, white, v.clamp(lo, hi));
-        if let Some(on) = id.enabled_mut(stack) {
-            *on = true;
-        }
+        id.set_on(stack, true);
     }
 
     /// The value as the readout shows it: "+0.35", "5400".
@@ -254,9 +252,7 @@ mod tests {
         for &id in InspectorSectionId::all() {
             for k in knobs(id) {
                 let mut stack = PhotoStack::default();
-                if let Some(on) = id.enabled_mut(&mut stack) {
-                    *on = false;
-                }
+                id.set_on(&mut stack, false);
                 let want = k.lo + (k.hi - k.lo) * 0.3;
                 k.set(id, &mut stack, &white, want);
                 let got = k.get(&stack, &white);

@@ -75,9 +75,9 @@ impl PhotoApp {
                 i.key_pressed(egui::Key::Escape) || i.key_pressed(egui::Key::N),
                 i.key_pressed(egui::Key::Enter),
                 i.key_pressed(egui::Key::ArrowLeft)
-                    || (i.key_pressed(egui::Key::Tab) && i.modifiers.shift),
+                    || crate::keys::hit(i, egui::Key::Tab, |m| m.shift),
                 i.key_pressed(egui::Key::ArrowRight),
-                i.key_pressed(egui::Key::Tab) && !i.modifiers.shift,
+                crate::keys::hit(i, egui::Key::Tab, |m| !m.shift),
             )
         });
         if left {

@@ -1030,7 +1030,12 @@ impl PhotoApp {
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing.x = 4.0;
             if widgets::chip(ui, false, "all").clicked() {
-                let all: Vec<PathBuf> = self.shelf.iter().map(|it| it.path.clone()).collect();
+                // Everything shown, as Ctrl+A.
+                let all: Vec<PathBuf> = self
+                    .displayed_indices()
+                    .into_iter()
+                    .map(|i| self.shelf[i].path.clone())
+                    .collect();
                 self.selection.select_all(&all);
             }
             if widgets::chip(ui, false, "none").clicked() {
@@ -1040,7 +1045,7 @@ impl PhotoApp {
             if n > 0 {
                 ui.label(theme::tag(format!("{n} selected")).color(theme::ACCENT));
                 if widgets::chip(ui, false, "remove").clicked() {
-                    let paths: Vec<PathBuf> = self.selection.selected.iter().cloned().collect();
+                    let paths = self.marked_paths();
                     self.remove_from_shelf(&paths);
                 }
                 // Removing leaves the library's copy taking up the phone's space; this
@@ -1316,7 +1321,7 @@ impl PhotoApp {
                 if let Some(p) = self.preset.take() {
                     let before = self.stack.clone();
                     self.stack = p.base;
-                    self.history.checkpoint(&before);
+                    self.checkpoint(&before);
                     self.needs_render = true;
                 }
             }
@@ -1329,11 +1334,11 @@ impl PhotoApp {
             let r = widgets::param_slider(ui, "strength", &mut pct, 0.0..=100.0, 0, 100.0);
             if r.changed() {
                 if r.drag_started() || !r.dragged() {
-                    self.history.checkpoint(&before);
+                    self.checkpoint(&before);
                 }
                 self.apply_look_quietly(look, pct / 100.0);
             } else if r.drag_started() {
-                self.history.checkpoint(&before);
+                self.checkpoint(&before);
             }
             ui.label(
                 theme::dim(format!(
@@ -1465,7 +1470,7 @@ impl PhotoApp {
     fn apply_look(&mut self, i: usize, strength: f32) {
         let before = self.stack.clone();
         self.apply_look_quietly(i, strength);
-        self.history.checkpoint(&before);
+        self.checkpoint(&before);
     }
 
     /// [`Self::apply_look`] without the undo step, for a strength drag already
@@ -1657,7 +1662,7 @@ impl PhotoApp {
                     self.needs_render = true;
                 }
                 if started {
-                    self.history.checkpoint(&snapshot);
+                    self.checkpoint(&snapshot);
                 }
                 if more {
                     self.compact_controls_open = true;
@@ -1985,10 +1990,10 @@ impl PhotoApp {
                     ui.spacing_mut().item_spacing.x = 4.0;
                     ui.add_space(6.0);
                     if let ToolView::Module(id) = view {
-                        if let Some(enabled) = id.enabled_mut(&mut self.stack) {
-                            if widgets::switch(ui, enabled).changed() {
-                                changed = true;
-                            }
+                        let mut on = id.is_on(&self.stack);
+                        if id.has_switch() && widgets::switch(ui, &mut on).changed() {
+                            id.set_on(&mut self.stack, on);
+                            changed = true;
                         }
                         if modified
                             && bar_icon(ui, BarIcon::Reset, false, "Reset this tool").clicked()
@@ -2030,7 +2035,7 @@ impl PhotoApp {
             if let ToolView::Module(id) = view {
                 self.focused_section = Some(id);
             }
-            self.history.checkpoint(&snapshot);
+            self.checkpoint(&snapshot);
             self.needs_render = true;
         }
     }
@@ -2172,14 +2177,12 @@ impl PhotoApp {
         self.module_body(ui, id, &mut changed, &mut started);
         if changed {
             // As on the desktop: touching a control turns its module on.
-            if let Some(on) = id.enabled_mut(&mut self.stack) {
-                *on = true;
-            }
+            id.set_on(&mut self.stack, true);
             self.focused_section = Some(id);
             self.needs_render = true;
         }
         if started {
-            self.history.checkpoint(&snapshot);
+            self.checkpoint(&snapshot);
         }
     }
 

@@ -168,26 +168,7 @@ impl PhotoApp {
             .map(|(i, _)| i)
             .collect();
 
-        {
-            let shelf = &self.shelf;
-            let descending = self.filter.sort_descending;
-            let order = |ord: std::cmp::Ordering| if descending { ord.reverse() } else { ord };
-            match self.filter.sort_by {
-                // A virtual copy follows its photo.
-                dam::SortBy::FileName => displayed.sort_by(|&a, &b| {
-                    order(
-                        (&shelf[a].sort_name, shelf[a].copy)
-                            .cmp(&(&shelf[b].sort_name, shelf[b].copy)),
-                    )
-                }),
-                dam::SortBy::Rating => displayed.sort_by(|&a, &b| {
-                    order(shelf[a].metadata.rating.cmp(&shelf[b].metadata.rating))
-                }),
-                dam::SortBy::FileSize => {
-                    displayed.sort_by(|&a, &b| order(shelf[a].bytes.cmp(&shelf[b].bytes)))
-                }
-            }
-        }
+        displayed.sort_by(|&a, &b| self.shelf_order(a, b));
 
         // 3. Store in cache
         if let Ok(mut borrow) = self.shelf_display_cache.try_borrow_mut() {
@@ -201,6 +182,24 @@ impl PhotoApp {
         }
 
         displayed
+    }
+
+    /// Which of two shelf items comes first in the filter's sort; those it cannot tell apart
+    /// keep the shelf's order.
+    pub(crate) fn shelf_order(&self, a: usize, b: usize) -> std::cmp::Ordering {
+        let (x, y) = (&self.shelf[a], &self.shelf[b]);
+        let ord = match self.filter.sort_by {
+            // A virtual copy follows its photo.
+            dam::SortBy::FileName => (&x.sort_name, x.copy).cmp(&(&y.sort_name, y.copy)),
+            dam::SortBy::Rating => x.metadata.rating.cmp(&y.metadata.rating),
+            dam::SortBy::FileSize => x.bytes.cmp(&y.bytes),
+        };
+        let ord = if self.filter.sort_descending {
+            ord.reverse()
+        } else {
+            ord
+        };
+        ord.then(a.cmp(&b))
     }
 
     /// The shelf under the stage: a strip of tiles with its filters behind one button, a
@@ -1008,7 +1007,7 @@ impl PhotoApp {
         if let Some(path) = action_remove {
             // The selection with it, if it was part of one, as the other actions do.
             let paths = if self.selection.is_selected(&path) {
-                self.selection.selected.iter().cloned().collect()
+                self.marked_paths()
             } else {
                 vec![path]
             };

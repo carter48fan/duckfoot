@@ -386,7 +386,6 @@ impl PhotoApp {
                                 }
                             }
                             if response.drag_stopped() {
-                                self.history.checkpoint(&self.stack);
                                 self.tat_drag = None;
                             }
                         }
@@ -447,7 +446,10 @@ impl PhotoApp {
                                     CropDrag::Draw { anchor: to_norm(p) }
                                 }
                                 None => {
-                                    self.history.checkpoint(&self.stack);
+                                    // As PhotoApp::checkpoint, whose borrow this is in.
+                                    let mut before = self.stack.clone();
+                                    before.geometry.crop = self.crop_before;
+                                    self.history.checkpoint(&before);
                                     let v = p - framed_now.center();
                                     CropDrag::Rotate {
                                         centre: framed_now.center(),

@@ -2,8 +2,25 @@
 
 use crate::*;
 
+/// `key` went down with modifiers `want` accepts. They are read from the key's own event:
+/// by the time a frame is drawn, a quick Ctrl+Z has let go of Ctrl already.
+pub(crate) fn hit(
+    i: &egui::InputState,
+    key: egui::Key,
+    want: impl Fn(&egui::Modifiers) -> bool,
+) -> bool {
+    i.events.iter().any(|e| {
+        matches!(e, egui::Event::Key { key: k, pressed: true, modifiers, .. }
+            if *k == key && want(modifiers))
+    })
+}
+
 impl PhotoApp {
     pub(crate) fn handle_keys(&mut self, ctx: &egui::Context, gpu: &Gpu) {
+        // Asked about closing: only that takes keys.
+        if self.closing.is_some() {
+            return;
+        }
         // Android's back gesture: close one thing per press, innermost first, and leave
         // the app only once there is nothing left to close.
         if ctx.input(|i| i.key_pressed(egui::Key::BrowserBack)) {
@@ -61,9 +78,11 @@ impl PhotoApp {
         }
         // DESIGN.md: hotkeys never fire while a text field has focus. Only a text field: a
         // button reached with Tab has focus too, and must not swallow every shortcut.
-        if ctx.egui_wants_keyboard_input() {
+        if ctx.text_edit_focused() {
             return;
         }
+        // What that button does with keys (press it, move on from it) is its own.
+        let on_widget = ctx.memory(|m| m.focused()).is_some();
         // `?` (or F1) opens the shortcut sheet; while it is up, keys only close it.
         let sheet = ctx.input(|i| {
             i.key_pressed(egui::Key::F1)
@@ -103,9 +122,7 @@ impl PhotoApp {
         if self.survey_keys(ctx, gpu) {
             return;
         }
-        if !self.layout.is_compact()
-            && ctx.input(|i| !i.modifiers.command && i.key_pressed(egui::Key::N))
-        {
+        if !self.layout.is_compact() && ctx.input(|i| hit(i, egui::Key::N, |m| !m.command)) {
             self.start_survey(ctx);
             return;
         }
@@ -118,7 +135,7 @@ impl PhotoApp {
             self.selected_spot = None;
             return;
         }
-        if ctx.input(|i| i.modifiers.command && i.modifiers.shift && i.key_pressed(egui::Key::V)) {
+        if ctx.input(|i| hit(i, egui::Key::V, |m| m.command && m.shift)) {
             self.paste_picker_open = !self.paste_picker_open;
             return;
         }
@@ -128,7 +145,7 @@ impl PhotoApp {
             }
             return;
         }
-        if ctx.input(|i| i.modifiers.command && !i.modifiers.shift && i.key_pressed(egui::Key::E))
+        if ctx.input(|i| hit(i, egui::Key::E, |m| m.command && !m.shift))
             && self.ready_image().is_some()
         {
             if self.layout.is_compact() {
@@ -141,12 +158,13 @@ impl PhotoApp {
         self.knob_keys(ctx);
         let (prev, next) = ctx.input(|i| {
             (
-                !i.modifiers.alt && i.key_pressed(egui::Key::ArrowLeft),
-                !i.modifiers.alt && i.key_pressed(egui::Key::ArrowRight),
+                hit(i, egui::Key::ArrowLeft, |m| !m.alt),
+                hit(i, egui::Key::ArrowRight, |m| !m.alt),
             )
         });
-        // A slider reached with Tab takes the arrows for itself.
-        let (prev, next) = if widgets::rail_has_focus(ctx) {
+        // A slider reached with Tab takes the arrows for itself, and from a button they
+        // move to the next.
+        let (prev, next) = if on_widget {
             (false, false)
         } else {
             (prev, next)
@@ -159,11 +177,10 @@ impl PhotoApp {
         }
         let (undo, redo) = ctx.input(|i| {
             (
-                i.modifiers.command && !i.modifiers.shift && i.key_pressed(egui::Key::Z),
+                hit(i, egui::Key::Z, |m| m.command && !m.shift),
                 // Ctrl+Y is Windows' own redo, harmless elsewhere: nothing else is on Y.
-                i.modifiers.command
-                    && ((i.modifiers.shift && i.key_pressed(egui::Key::Z))
-                        || (!i.modifiers.shift && i.key_pressed(egui::Key::Y))),
+                hit(i, egui::Key::Z, |m| m.command && m.shift)
+                    || hit(i, egui::Key::Y, |m| m.command && !m.shift),
             )
         });
         if undo {
@@ -175,15 +192,12 @@ impl PhotoApp {
 
         let (save, copy, paste, split_toggle, ctrl_a, batch_export) = ctx.input(|i| {
             (
-                i.modifiers.command && !i.modifiers.shift && i.key_pressed(egui::Key::S),
-                i.modifiers.command && !i.modifiers.shift && i.key_pressed(egui::Key::C),
-                i.modifiers.command
-                    && !i.modifiers.shift
-                    && !i.modifiers.alt
-                    && i.key_pressed(egui::Key::V),
+                hit(i, egui::Key::S, |m| m.command && !m.shift),
+                hit(i, egui::Key::C, |m| m.command && !m.shift),
+                hit(i, egui::Key::V, |m| m.command && !m.shift && !m.alt),
                 i.key_pressed(egui::Key::Backslash),
-                i.modifiers.command && !i.modifiers.shift && i.key_pressed(egui::Key::A),
-                i.modifiers.command && i.modifiers.shift && i.key_pressed(egui::Key::E),
+                hit(i, egui::Key::A, |m| m.command && !m.shift),
+                hit(i, egui::Key::E, |m| m.command && m.shift),
             )
         });
         if save {
@@ -195,10 +209,10 @@ impl PhotoApp {
         if paste {
             self.paste_adjustments();
         }
-        if ctx.input(|i| i.modifiers.command && i.modifiers.alt && i.key_pressed(egui::Key::V)) {
+        if ctx.input(|i| hit(i, egui::Key::V, |m| m.command && m.alt)) {
             self.same_as_previous();
         }
-        if ctx.input(|i| i.modifiers.command && i.key_pressed(egui::Key::Quote)) {
+        if ctx.input(|i| hit(i, egui::Key::Quote, |m| m.command)) {
             if let Some(path) = self.loaded_path.clone() {
                 self.make_virtual_copy(gpu, &path);
             }
@@ -225,8 +239,8 @@ impl PhotoApp {
         if self.cropping {
             let (swap, guide) = ctx.input(|i| {
                 (
-                    !i.modifiers.command && i.key_pressed(egui::Key::X),
-                    !i.modifiers.command && i.key_pressed(egui::Key::O),
+                    hit(i, egui::Key::X, |m| !m.command),
+                    hit(i, egui::Key::O, |m| !m.command),
                 )
             });
             if swap {
@@ -238,9 +252,9 @@ impl PhotoApp {
         }
         let (pick, reject, unflag) = ctx.input(|i| {
             (
-                !i.modifiers.command && i.key_pressed(egui::Key::P),
-                !self.cropping && !i.modifiers.command && i.key_pressed(egui::Key::X),
-                !i.modifiers.command && i.key_pressed(egui::Key::U),
+                hit(i, egui::Key::P, |m| !m.command),
+                !self.cropping && hit(i, egui::Key::X, |m| !m.command),
+                hit(i, egui::Key::U, |m| !m.command),
             )
         });
         if pick {
@@ -253,34 +267,23 @@ impl PhotoApp {
             self.set_flag_for_selection(photo_engine::Flag::Unflagged);
         }
 
+        let plain = |i: &egui::InputState, k: egui::Key| hit(i, k, |m| !m.command);
         let rating_cmd = ctx.input(|i| {
-            if !i.modifiers.command {
-                if i.key_pressed(egui::Key::Num1) {
-                    Some(1)
-                } else if i.key_pressed(egui::Key::Num2) {
-                    Some(2)
-                } else if i.key_pressed(egui::Key::Num3) {
-                    Some(3)
-                } else if i.key_pressed(egui::Key::Num4) {
-                    Some(4)
-                } else if i.key_pressed(egui::Key::Num5) {
-                    Some(5)
-                } else if i.key_pressed(egui::Key::Num0) {
-                    Some(0)
-                } else {
-                    None
-                }
-            } else {
-                None
-            }
+            [
+                egui::Key::Num0,
+                egui::Key::Num1,
+                egui::Key::Num2,
+                egui::Key::Num3,
+                egui::Key::Num4,
+                egui::Key::Num5,
+            ]
+            .iter()
+            .position(|k| plain(i, *k))
         });
         if let Some(r) = rating_cmd {
-            self.set_rating_for_selection(r);
+            self.set_rating_for_selection(r as u8);
         }
         let label_cmd = ctx.input(|i| {
-            if i.modifiers.command {
-                return None;
-            }
             [
                 egui::Key::Num6,
                 egui::Key::Num7,
@@ -288,7 +291,7 @@ impl PhotoApp {
                 egui::Key::Num9,
             ]
             .iter()
-            .position(|k| i.key_pressed(*k))
+            .position(|k| plain(i, *k))
         });
         if let Some(n) = label_cmd {
             self.set_label_for_selection(Some(labels::LABELS[n].0));
@@ -296,9 +299,9 @@ impl PhotoApp {
 
         let (fit, actual, zoom_toggle) = ctx.input(|i| {
             (
-                i.modifiers.command && i.key_pressed(egui::Key::Num0),
-                i.modifiers.command && i.key_pressed(egui::Key::Num1),
-                !i.modifiers.command && i.key_pressed(egui::Key::Z),
+                hit(i, egui::Key::Num0, |m| m.command),
+                hit(i, egui::Key::Num1, |m| m.command),
+                hit(i, egui::Key::Z, |m| !m.command),
             )
         });
         if fit {
@@ -315,22 +318,17 @@ impl PhotoApp {
             }
         }
 
-        if ctx.input(|i| !i.modifiers.command && i.key_pressed(egui::Key::J)) {
+        if ctx.input(|i| hit(i, egui::Key::J, |m| !m.command)) {
             self.clip_overlay = !self.clip_overlay;
         }
-        if !self.layout.is_compact()
-            && ctx.input(|i| i.modifiers.command && i.key_pressed(egui::Key::Comma))
-        {
+        if !self.layout.is_compact() && ctx.input(|i| hit(i, egui::Key::Comma, |m| m.command)) {
             self.preferences_open = !self.preferences_open;
         }
         // The shelf under the stage: F shows or hides it, G makes it a grid or a strip.
         if !self.layout.is_compact() {
             let (f, g) = ctx.input(|i| {
-                let plain = !i.modifiers.command && !i.modifiers.shift && !i.modifiers.alt;
-                (
-                    plain && i.key_pressed(egui::Key::F),
-                    plain && i.key_pressed(egui::Key::G),
-                )
+                let bare = |m: &egui::Modifiers| !m.command && !m.shift && !m.alt;
+                (hit(i, egui::Key::F, bare), hit(i, egui::Key::G, bare))
             });
             if f {
                 self.strip = if self.strip == StripMode::Hidden {
@@ -347,12 +345,12 @@ impl PhotoApp {
                 };
             }
         }
-        if ctx.input(|i| !i.modifiers.command && !i.modifiers.shift && i.key_pressed(egui::Key::S))
+        if ctx.input(|i| hit(i, egui::Key::S, |m| !m.command && !m.shift))
             && !self.layout.is_compact()
         {
             self.proofing = !self.proofing;
         }
-        if ctx.input(|i| !i.modifiers.command && i.key_pressed(egui::Key::W))
+        if ctx.input(|i| hit(i, egui::Key::W, |m| !m.command))
             && self.ready_image().is_some()
             && !self.cropping
         {
@@ -362,13 +360,13 @@ impl PhotoApp {
         let (rot_left, rot_right, flip_h, flip_v, crop_toggle, crop_esc, crop_enter) =
             ctx.input(|i| {
                 (
-                    !i.modifiers.command && i.key_pressed(egui::Key::OpenBracket),
-                    !i.modifiers.command && i.key_pressed(egui::Key::CloseBracket),
-                    !i.modifiers.command && i.key_pressed(egui::Key::H),
-                    !i.modifiers.command && i.key_pressed(egui::Key::V),
-                    !i.modifiers.command && i.key_pressed(egui::Key::C),
+                    hit(i, egui::Key::OpenBracket, |m| !m.command),
+                    hit(i, egui::Key::CloseBracket, |m| !m.command),
+                    hit(i, egui::Key::H, |m| !m.command),
+                    hit(i, egui::Key::V, |m| !m.command),
+                    hit(i, egui::Key::C, |m| !m.command),
                     i.key_pressed(egui::Key::Escape),
-                    i.key_pressed(egui::Key::Enter),
+                    !on_widget && i.key_pressed(egui::Key::Enter),
                 )
             });
         if rot_left {
@@ -399,15 +397,21 @@ impl PhotoApp {
 
     /// Turn or mirror the open photo as one undo step. Waits for the decode: until then
     /// the photo's true orientation is not known, so there is nothing sound to turn.
-    pub(crate) fn geometry_edit(&mut self, edit: impl FnOnce(&mut Geometry)) {
+    /// Mid-crop, the crop that Cancel returns to turns with it.
+    pub(crate) fn geometry_edit(&mut self, edit: impl Fn(&mut Geometry)) {
         if self.ready_image().is_none() {
             return;
         }
         let before = self.stack.clone();
         edit(&mut self.stack.geometry);
         if self.stack != before {
-            self.history.checkpoint(&before);
-            self.rebase_crop();
+            self.checkpoint(&before);
+            if self.cropping {
+                let mut kept = before.geometry;
+                kept.crop = self.crop_before;
+                edit(&mut kept);
+                self.crop_before = kept.crop;
+            }
             self.needs_render = true;
         }
     }

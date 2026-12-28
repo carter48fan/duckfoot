@@ -154,6 +154,11 @@ impl PhotoApp {
 
     /// Marks the session closed, saved or not (the user chose to quit anyway).
     pub fn end_session(&mut self) {
+        // Another Duckfoot's marker is not this one's to take away.
+        if self.second_instance {
+            return;
+        }
+        self.session_lock = None;
         if let Some(lock) = session_lock_path(self.settings_dir.as_deref()) {
             let _ = std::fs::remove_file(lock);
         }
@@ -274,14 +279,33 @@ impl PhotoApp {
         self.update_metadata(p, move |m| m.flag = flag);
     }
 
+    /// The photos a mark is for: those selected that the filter shows (and the open one, if
+    /// it is selected, which is on screen whatever the filter), or the open one if none is
+    /// selected. A photo selected, then filtered out of sight, is not marked unseen.
+    pub(crate) fn marked_paths(&self) -> Vec<PathBuf> {
+        if self.selection.is_empty() {
+            return self.loaded_path.iter().cloned().collect();
+        }
+        let mut paths: Vec<PathBuf> = self
+            .displayed_indices()
+            .into_iter()
+            .map(|i| &self.shelf[i].path)
+            .filter(|p| self.selection.is_selected(p))
+            .cloned()
+            .collect();
+        if let Some(open) = &self.loaded_path {
+            if self.selection.is_selected(open) && !paths.contains(open) {
+                paths.push(open.clone());
+            }
+        }
+        paths
+    }
+
     pub fn set_rating_for_selection(&mut self, rating: u8) {
-        let paths: Vec<PathBuf> = if !self.selection.is_empty() {
-            self.selection.selected.iter().cloned().collect()
-        } else if let Some(p) = &self.loaded_path {
-            vec![p.clone()]
-        } else {
+        let paths = self.marked_paths();
+        if paths.is_empty() {
             return;
-        };
+        }
 
         let count = paths.len();
         for p in &paths {
@@ -291,13 +315,10 @@ impl PhotoApp {
     }
 
     pub fn set_flag_for_selection(&mut self, flag: photo_engine::Flag) {
-        let paths: Vec<PathBuf> = if !self.selection.is_empty() {
-            self.selection.selected.iter().cloned().collect()
-        } else if let Some(p) = &self.loaded_path {
-            vec![p.clone()]
-        } else {
+        let paths = self.marked_paths();
+        if paths.is_empty() {
             return;
-        };
+        }
 
         let count = paths.len();
         let flag_str = match flag {
@@ -650,12 +671,19 @@ impl PhotoApp {
 
     pub fn add_to_shelf(&mut self, gpu: &Gpu, paths: Vec<PathBuf>) {
         let open_first = self.loaded_path.is_none();
-        let mut to_open = None;
+        let first = self.shelve(paths);
+        if let Some(first) = first.filter(|_| open_first) {
+            self.edit_when_opened = true;
+            self.open_path(gpu, first);
+        }
+    }
+
+    /// Put `paths` on the shelf without opening any; the first that was not there yet.
+    pub(crate) fn shelve(&mut self, paths: Vec<PathBuf>) -> Option<PathBuf> {
+        let mut first = None;
         for path in paths {
             if !self.shelf.contains(&path) {
-                if open_first && to_open.is_none() {
-                    to_open = Some(path.clone());
-                }
+                first.get_or_insert_with(|| path.clone());
                 // Its thumbnail is asked for when its tile is first in view (WP5.2), its
                 // sidecar and size read off this thread (WP5.3).
                 self.shelf_pending.insert(path.clone());
@@ -664,10 +692,7 @@ impl PhotoApp {
             }
         }
         self.bump_shelf_epoch();
-        if let Some(first) = to_open {
-            self.edit_when_opened = true;
-            self.open_path(gpu, first);
-        }
+        first
     }
 
     /// A virtual copy of `of` (W-05): its edits and marks as they stand, with a history of
@@ -785,7 +810,7 @@ impl PhotoApp {
     pub(crate) fn request_thumbnail(&mut self, path: &std::path::Path) {
         // Asked every frame for every tile in view: the set answers first, so the disk (a
         // dead network share, say) is touched once per photo, not once per frame.
-        if self.thumbs_requested.contains(path) {
+        if self.held_back.is_some() || self.thumbs_requested.contains(path) {
             return;
         }
         if !photo_engine::copies::source_file(path).exists() {
@@ -869,16 +894,24 @@ impl PhotoApp {
         if order.is_empty() {
             return None;
         }
-        let current = self
+        let open = self
             .loading
             .as_ref()
             .map(|(p, _)| p)
-            .or(self.loaded_path.as_ref())
-            .and_then(|p| order.iter().position(|&i| &self.shelf[i].path == p));
+            .or(self.loaded_path.as_ref());
+        let current = open.and_then(|p| order.iter().position(|&i| &self.shelf[i].path == p));
         let n = order.len() as isize;
         let next = match current {
             Some(i) => (i as isize + dir).rem_euclid(n) as usize,
-            None => 0,
+            // The filter hides it, as it does one just rejected: on from where it was.
+            None => {
+                let was = open.and_then(|p| self.shelf.iter().position(|it| &it.path == p));
+                let after = was.map_or(0, |was| {
+                    order.partition_point(|&i| self.shelf_order(i, was).is_lt())
+                });
+                let step = if dir > 0 { dir - 1 } else { dir };
+                (after as isize + step).rem_euclid(n) as usize
+            }
         };
         // Past any photo whose file is missing, unless every one is.
         let n = order.len();
@@ -953,6 +986,8 @@ impl PhotoApp {
             ));
             return;
         }
+        // Nothing is held back any more: this one is asked for.
+        self.held_back = None;
         // Its metadata comes with its thumbnail, and the Info card wants it whether or
         // not its tile is in view.
         self.request_thumbnail(&path);
@@ -1009,6 +1044,8 @@ impl PhotoApp {
             .flatten();
         self.error = None;
         self.pending_leave = None;
+        // What a group's switch turned off, it turned off in the photo before.
+        self.bypassed.clear();
         // A mask belongs to the photo it was drawn on.
         self.selected_mask = None;
         self.mask_drag = None;
@@ -1509,6 +1546,16 @@ impl PhotoApp {
         self.pending_drops.push(path);
     }
 
+    /// Photos and folders given on the command line, or by a file manager: opened as if
+    /// dropped on the window. Their paths may be relative to wherever that was run.
+    pub fn open_from_outside(&mut self, paths: Vec<PathBuf>) {
+        self.pending_drops.extend(
+            paths
+                .into_iter()
+                .map(|p| std::path::absolute(&p).unwrap_or(p)),
+        );
+    }
+
     pub(crate) fn take_drops(&mut self, gpu: &Gpu) {
         if self.pending_drops.is_empty() {
             return;
@@ -1534,7 +1581,7 @@ impl PhotoApp {
         }
         let Some(first) = photos.first().cloned() else {
             if folders == 0 {
-                self.set_status("Nothing dropped that Duckfoot can open");
+                self.set_status("Nothing there that Duckfoot can open");
             }
             return;
         };

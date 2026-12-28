@@ -271,12 +271,12 @@ impl PhotoApp {
             return;
         }
         let (up, down, left, right) = ctx.input(|i| {
-            let alt = i.modifiers.alt;
+            let alt = |key| crate::keys::hit(i, key, |m| m.alt);
             (
-                alt && i.key_pressed(egui::Key::ArrowUp),
-                alt && i.key_pressed(egui::Key::ArrowDown),
-                alt && i.key_pressed(egui::Key::ArrowLeft),
-                alt && i.key_pressed(egui::Key::ArrowRight),
+                alt(egui::Key::ArrowUp),
+                alt(egui::Key::ArrowDown),
+                alt(egui::Key::ArrowLeft),
+                alt(egui::Key::ArrowRight),
             )
         });
         let module = self.knob_module();

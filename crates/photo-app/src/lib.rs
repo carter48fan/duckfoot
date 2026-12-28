@@ -50,6 +50,7 @@ mod modules;
 mod parts;
 pub mod paste;
 mod preferences;
+mod quit;
 mod requests;
 mod session;
 pub mod tat;
@@ -514,6 +515,8 @@ pub(crate) enum NoticeAction {
     UpdateRendering,
     /// Go on without edits that could not be saved.
     LeaveUnsaved,
+    /// Open the photo and thumbnails held back after a run that ended badly.
+    LoadPhotos,
 }
 
 /// What an export writes, taken when its picker was opened.
@@ -574,6 +577,7 @@ impl NoticeAction {
             NoticeAction::TourAgain => "next launch",
             NoticeAction::UpdateRendering => "update",
             NoticeAction::LeaveUnsaved => "leave without saving",
+            NoticeAction::LoadPhotos => "load photos",
             _ => "undo",
         }
     }
@@ -952,6 +956,18 @@ pub struct PhotoApp {
     pending_alone: Option<PathBuf>,
     /// What was asked for that closes the open photo, whose edits could not be saved.
     pending_leave: Option<Leave>,
+    /// Why the window has not closed yet, while the user is asked about it.
+    closing: Option<quit::Closing>,
+    /// The window may close.
+    quit: bool,
+    /// This run's session marker, locked: another Duckfoot has the session while it is.
+    session_lock: Option<std::fs::File>,
+    /// Another Duckfoot is running and has the session and settings: this one leaves both
+    /// as they are.
+    second_instance: bool,
+    /// After a run that ended badly, the photo that was open then. Until the user opens
+    /// one, nothing is decoded: whatever ended that run may do it again.
+    held_back: Option<Option<PathBuf>>,
     /// The photo expected next, being made ready while this one is looked at.
     prefetch: Option<(PathBuf, Prefetch)>,
     /// The way the last step went (+1 or -1): the side the next photo is expected on.
@@ -1019,14 +1035,8 @@ impl PhotoApp {
             .unwrap_or_else(settings::default_compact_sections);
         // A marker left by the last run means it ended without `shutdown` — a crash, a
         // kill, a power cut. Autosave will have kept the edits; say so.
-        let lock = session_lock_path(settings_dir.as_deref());
-        let unclean = lock.as_ref().is_some_and(|l| l.is_file());
-        if let Some(lock) = &lock {
-            if let Some(dir) = lock.parent() {
-                let _ = std::fs::create_dir_all(dir);
-            }
-            let _ = std::fs::write(lock, std::process::id().to_string());
-        }
+        let (session_lock, second_instance, unclean) =
+            take_session(session_lock_path(settings_dir.as_deref()));
         let mut app = Self {
             engine,
             stack: PhotoStack::default(),
@@ -1201,6 +1211,11 @@ impl PhotoApp {
             pending_open: None,
             pending_alone: None,
             pending_leave: None,
+            closing: None,
+            quit: false,
+            session_lock,
+            second_instance,
+            held_back: None,
             exported_stack: None,
             prefetch: None,
             step_dir: 1,
@@ -1218,16 +1233,32 @@ impl PhotoApp {
             gestures_excluded: Vec::new(),
             cutout_studio: cutout_studio::CutoutStudioState::default(),
         };
-        if unclean {
-            app.set_status("Duckfoot did not close cleanly last time; edits up to then were saved");
+        app.restore_session(gpu, unclean);
+        if second_instance {
+            app.set_status(
+                "Duckfoot is already open: this window starts empty, and what is set here is \
+                 not remembered",
+            );
+        } else if unclean {
+            let was_open = match app.held_back.as_ref().and_then(|p| p.as_deref()) {
+                Some(p) => format!(" with {} open", file_name(p)),
+                None => String::new(),
+            };
+            let said = format!(
+                "Duckfoot did not close cleanly last time{was_open}; edits up to then were saved"
+            );
+            if app.held_back.is_some() {
+                app.set_status_undoable(said, NoticeAction::LoadPhotos);
+            } else {
+                app.set_status(said);
+            }
         }
-        app.restore_session(gpu);
         app
     }
 
     /// Put back how the app was left: arrangement, recipes, the shelf and the open photo.
     /// Photos no longer where they were are skipped.
-    fn restore_session(&mut self, gpu: &Gpu) {
+    fn restore_session(&mut self, gpu: &Gpu, unclean: bool) {
         let s = self.settings.clone();
         self.reload_user_presets();
         if let Some(sections) = s.inspector_sections {
@@ -1278,7 +1309,7 @@ impl PhotoApp {
         self.batch_output_dir = s.batch_output_dir.filter(|d| d.is_dir());
         // Missing photos are shelved too, and shown as missing. One photo at a time starts
         // each session empty: the photo is chosen anew, from the gallery it lives in.
-        let shelf = if self.single_photo() {
+        let shelf = if self.single_photo() || self.second_instance {
             // What was exported last time goes once another photo is opened, not now: with
             // nothing open yet, the user may be here to go on with that one.
             Vec::new()
@@ -1286,11 +1317,17 @@ impl PhotoApp {
             s.shelf
         };
         if !shelf.is_empty() {
-            self.add_to_shelf(gpu, shelf);
-            if let Some(last) = s
+            let last = s
                 .last_open
-                .filter(|p| photo_engine::copies::source_file(p).is_file())
-            {
+                .filter(|p| photo_engine::copies::source_file(p).is_file());
+            if unclean {
+                // A photo that crashes the app must not do it at every launch.
+                self.held_back = Some(last);
+                self.shelve(shelf);
+                return;
+            }
+            self.add_to_shelf(gpu, shelf);
+            if let Some(last) = last {
                 self.open_path(gpu, last);
             }
             // A restored session opens where it was left, not on the Edit sheet.
@@ -1324,7 +1361,10 @@ impl PhotoApp {
             s.last_open = None;
         } else {
             s.shelf = self.shelf.iter().map(|it| it.path.clone()).collect();
-            s.last_open = self.loaded_path.clone();
+            s.last_open = self
+                .loaded_path
+                .clone()
+                .or_else(|| self.held_back.clone().flatten());
         }
         self.save_settings();
     }
@@ -1458,6 +1498,11 @@ impl PhotoApp {
                                 .map(|(_, b)| b.luminance)
                                 .unwrap_or(0.0),
                         };
+                        // The whole drag is one undo step, begun here: with the module on
+                        // already, nothing has changed yet to tell the checkpoint below.
+                        if self.stack.color_eq.enabled {
+                            self.checkpoint(&before);
+                        }
                         self.stack.color_eq.enabled = true;
                         self.tat_drag = Some(tat::TatDrag {
                             band_name,
@@ -1475,7 +1520,7 @@ impl PhotoApp {
         match outcome {
             Ok(Ok(msg)) => {
                 if self.stack != before {
-                    self.history.checkpoint(&before);
+                    self.checkpoint(&before);
                     self.needs_render = true;
                 }
                 self.set_status(msg);
@@ -1518,7 +1563,7 @@ impl PhotoApp {
         let before = self.stack.clone();
         change(&mut self.stack);
         if self.stack != before {
-            self.history.checkpoint(&before);
+            self.checkpoint(&before);
             self.needs_render = true;
         }
     }
@@ -1624,6 +1669,9 @@ impl PhotoApp {
     }
 
     fn save_settings(&self) {
+        if self.second_instance {
+            return;
+        }
         self.settings
             .save_if_changed(self.settings_dir.as_deref(), &self.settings_written);
     }
@@ -1645,6 +1693,12 @@ impl PhotoApp {
     #[doc(hidden)]
     pub fn ask_to_export_for_tests(&mut self, ctx: &egui::Context) {
         self.pick_and_export(ctx);
+    }
+
+    /// How many thumbnails have been made.
+    #[doc(hidden)]
+    pub fn thumbnails_for_tests(&self) -> usize {
+        self.thumbs_requested.len()
     }
 
     /// Why the last export failed, if it did.
@@ -1782,6 +1836,12 @@ impl PhotoApp {
             NoticeAction::CancelScan => self.cancel_reading(),
             NoticeAction::UpdateRendering => self.update_rendering(),
             NoticeAction::LeaveUnsaved => self.leave_unsaved(),
+            NoticeAction::LoadPhotos => {
+                if let Some(last) = self.held_back.take() {
+                    self.pending_open =
+                        last.or_else(|| self.shelf.iter().next().map(|it| it.path.clone()));
+                }
+            }
             NoticeAction::TourAgain => {
                 self.settings.tour_again = true;
                 self.save_settings();
@@ -2043,6 +2103,7 @@ impl PhotoApp {
         if self.layout.is_compact() {
             self.compact_layout(ui, gpu, screen);
             self.about_window(&ctx);
+            self.quit_window(&ctx);
         } else {
             // Room to breathe on the desktop (the phone keeps its own, finger-sized). Panels
             // inherit this; a few set their own rhythm inside.
@@ -2068,6 +2129,7 @@ impl PhotoApp {
             self.shortcuts_overlay(&ctx);
             self.preferences_window(&ctx);
             self.about_window(&ctx);
+            self.quit_window(&ctx);
             self.help_window(&ctx);
             self.welcome(&ctx);
             self.desk_tour(&ctx);
@@ -2168,6 +2230,34 @@ fn session_lock_path(settings_dir: Option<&Path>) -> Option<PathBuf> {
         return None;
     }
     settings_dir.map(|d| d.join("session.lock"))
+}
+
+/// Begin a session: its marker, held locked for as long as it runs; whether another
+/// Duckfoot holds it instead; and whether the last session never took its own away.
+fn take_session(path: Option<PathBuf>) -> (Option<std::fs::File>, bool, bool) {
+    use std::io::Write as _;
+    let Some(path) = path else {
+        return (None, false, false);
+    };
+    let left_behind = path.is_file();
+    if let Some(dir) = path.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(&path);
+    let Ok(mut file) = file else {
+        return (None, false, left_behind);
+    };
+    if let Err(std::fs::TryLockError::WouldBlock) = file.try_lock() {
+        return (None, true, false);
+    }
+    // Any other refusal is a filesystem without locks: a session as before there were any.
+    let _ = file.set_len(0);
+    let _ = file.write_all(std::process::id().to_string().as_bytes());
+    (Some(file), false, left_behind)
 }
 
 fn file_name(path: &std::path::Path) -> String {

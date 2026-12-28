@@ -64,9 +64,9 @@ impl PhotoApp {
                     ui.label(theme::dim(text).size(12.0));
                     return;
                 }
-                let g = &mut self.stack.geometry;
-                let mut edited = false;
-                let mut turned = false;
+                let g = self.stack.geometry;
+                let mut reset_crop = false;
+                let mut turn: Option<fn(&mut Geometry)> = None;
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = widgets::sized(ui, 4.0, 8.0);
                     if geometry_icon_button(
@@ -77,9 +77,7 @@ impl PhotoApp {
                     )
                     .clicked()
                     {
-                        g.rotate_left();
-                        edited = true;
-                        turned = true;
+                        turn = Some(Geometry::rotate_left);
                     }
                     if geometry_icon_button(
                         ui,
@@ -89,9 +87,7 @@ impl PhotoApp {
                     )
                     .clicked()
                     {
-                        g.rotate_right();
-                        edited = true;
-                        turned = true;
+                        turn = Some(Geometry::rotate_right);
                     }
                     if geometry_icon_button(
                         ui,
@@ -101,9 +97,7 @@ impl PhotoApp {
                     )
                     .clicked()
                     {
-                        g.flip_h();
-                        edited = true;
-                        turned = true;
+                        turn = Some(Geometry::flip_h);
                     }
                     if geometry_icon_button(
                         ui,
@@ -113,15 +107,12 @@ impl PhotoApp {
                     )
                     .clicked()
                     {
-                        g.flip_v();
-                        edited = true;
-                        turned = true;
+                        turn = Some(Geometry::flip_v);
                     }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         ui.add_enabled_ui(!g.crop.is_full_frame(), |ui| {
                             if widgets::outlined_chip(ui, true, false, "reset crop").clicked() {
-                                g.crop = Crop::default();
-                                edited = true;
+                                reset_crop = true;
                             }
                         });
                         if self.cropping {
@@ -129,11 +120,14 @@ impl PhotoApp {
                         }
                     });
                 });
-                if edited {
-                    discrete!();
+                if let Some(turn) = turn {
+                    self.geometry_edit(turn);
                 }
-                if turned {
-                    self.rebase_crop();
+                if reset_crop {
+                    self.stack.geometry.crop = Crop::default();
+                    *changed = true;
+                    // Being framed, it is part of what Apply makes one step.
+                    *started |= !self.cropping;
                 }
                 ui.horizontal_wrapped(|ui| {
                     let pad = widgets::sized(ui, 3.0, 6.0);
@@ -619,7 +613,6 @@ impl PhotoApp {
                         ));
                     }
                     CurveChannel::Red => {
-                        self.stack.rgb_curves.enabled = true;
                         track!(curve_editor_channel(
                             ui,
                             &mut self.stack.rgb_curves.params.red,
@@ -627,7 +620,6 @@ impl PhotoApp {
                         ));
                     }
                     CurveChannel::Green => {
-                        self.stack.rgb_curves.enabled = true;
                         track!(curve_editor_channel(
                             ui,
                             &mut self.stack.rgb_curves.params.green,
@@ -635,7 +627,6 @@ impl PhotoApp {
                         ));
                     }
                     CurveChannel::Blue => {
-                        self.stack.rgb_curves.enabled = true;
                         track!(curve_editor_channel(
                             ui,
                             &mut self.stack.rgb_curves.params.blue,
@@ -1617,11 +1608,14 @@ impl PhotoApp {
                             let r3 =
                                 widgets::param_slider(ui, "feather", &mut f, 0.1..=100.0, 0, 10.0);
                             if r1.changed() || r2.changed() || r3.changed() {
+                                // Only when moved: through percent and back is not exact.
                                 range[0] = (min_l / 100.0).min(max_l / 100.0);
                                 range[1] = (max_l / 100.0).max(min_l / 100.0);
                                 *feather = f / 100.0;
-                                discrete!();
                             }
+                            track!(r1);
+                            track!(r2);
+                            track!(r3);
                         }
                         RangeMask::Color {
                             hue,
@@ -1640,9 +1634,9 @@ impl PhotoApp {
                             );
                             let r3 =
                                 widgets::param_slider(ui, "feather", feather, 0.1..=90.0, 0, 15.0);
-                            if r1.changed() || r2.changed() || r3.changed() {
-                                discrete!();
-                            }
+                            track!(r1);
+                            track!(r2);
+                            track!(r3);
                         }
                     }
                 } else if n > 0 {

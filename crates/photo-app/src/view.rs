@@ -131,12 +131,14 @@ impl PhotoApp {
         }
     }
 
-    /// A turn or flip mid-session moves the crop into a new frame, and is its own undo
-    /// step; Cancel returns to the crop as it stands after it, not to one in the old frame.
-    pub(crate) fn rebase_crop(&mut self) {
+    /// Make an undo step of `before`, the stack as it was until just now. A crop still
+    /// being framed is not in it: undoing returns to the crop as last applied.
+    pub(crate) fn checkpoint(&mut self, before: &PhotoStack) {
+        let mut before = before.clone();
         if self.cropping {
-            self.crop_before = self.stack.geometry.crop;
+            before.geometry.crop = self.crop_before;
         }
+        self.history.checkpoint(&before);
     }
 
     /// The part of the frame on screen: all of it while framing, otherwise the crop.
