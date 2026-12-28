@@ -24,6 +24,16 @@ Open a photo, make it look the way you remember, and save a copy to share. Duckf
 
 ---
 
+<div align="center">
+
+<img src="./docs/images/desktop.jpg" alt="Duckfoot on the desktop: a landscape at dusk, with its histogram and light sliders beside it and four photos on the shelf below" width="860" />
+
+<img src="./docs/images/phone.jpg" alt="The phone layout: the looks to choose from, and the exposure dial" width="430" />
+
+<sub>The pictures being edited are drawn for this page, not photographs.</sub>
+
+</div>
+
 ## What you can do
 
 | | |
