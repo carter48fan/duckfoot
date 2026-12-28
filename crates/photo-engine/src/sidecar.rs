@@ -202,16 +202,31 @@ pub fn fallback_sidecar_path(raw_path: &Path) -> Option<PathBuf> {
     fallback_path_in(FALLBACK_DIR.get()?, raw_path)
 }
 
+const FNV_START: u64 = 0xcbf2_9ce4_8422_2325;
+
+fn fnv1a(from: u64, bytes: &[u8]) -> u64 {
+    bytes.iter().fold(from, |h, b| {
+        (h ^ u64::from(*b)).wrapping_mul(0x0100_0000_01b3)
+    })
+}
+
+/// The fallback earlier builds left for `raw_path`, named from the path alone. It is this
+/// photo's unless the photo was taken since: then the path has come to hold another. Only
+/// read; the next save goes under the photo's own name.
+fn earlier_fallback(raw_path: &Path) -> Option<PathBuf> {
+    let name = fnv1a(FNV_START, raw_path.as_os_str().as_encoded_bytes());
+    let old = FALLBACK_DIR
+        .get()?
+        .join(format!("{name:016x}.{SIDECAR_EXT}"));
+    let edited = fs::metadata(&old).ok()?.modified().ok()?;
+    let photo = fs::metadata(crate::copies::source_file(raw_path)).ok()?;
+    (photo.modified().ok()? <= edited).then_some(old)
+}
+
 fn fallback_path_in(dir: &Path, raw_path: &Path) -> Option<PathBuf> {
     use std::io::Read;
-    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
-    let mut eat = |bytes: &[u8]| {
-        for b in bytes {
-            h ^= u64::from(*b);
-            h = h.wrapping_mul(0x0100_0000_01b3);
-        }
-    };
-    eat(raw_path.as_os_str().as_encoded_bytes());
+    let mut h = fnv1a(FNV_START, raw_path.as_os_str().as_encoded_bytes());
+    let mut eat = |bytes: &[u8]| h = fnv1a(h, bytes);
     // A photo that cannot be read cannot be told from another: no fallback for it.
     let file = fs::File::open(crate::copies::source_file(raw_path)).ok()?;
     eat(&file.metadata().ok()?.len().to_le_bytes());
@@ -263,7 +278,7 @@ pub fn find_sidecar(raw_path: &Path) -> Option<PathBuf> {
     match (beside, fallback) {
         (Some(b), Some(f)) if modified(&b) > modified(&f) => Some(b),
         (_, Some(f)) => Some(f),
-        (b, None) => b,
+        (b, None) => b.or_else(|| earlier_fallback(raw_path)),
     }
 }
 
@@ -559,6 +574,23 @@ mod tests {
         fs::write(&photo, b"card two").unwrap();
         assert_eq!(ev(&photo), None, "another card's edits");
         let _ = fs::remove_file(fallback);
+
+        // Left by an earlier build, whose name for it was the path alone.
+        let path = photo.as_os_str().as_encoded_bytes();
+        let old = store.join(format!("{:016x}.{SIDECAR_EXT}", fnv1a(FNV_START, path)));
+        fs::write(&old, with_ev(3.0)).unwrap();
+        assert_eq!(ev(&photo), Some(3.0), "edits made before the update");
+        let taken = |when| {
+            let file = fs::File::options().write(true).open(&photo).unwrap();
+            file.set_modified(when).unwrap();
+        };
+        taken(later);
+        assert_eq!(
+            ev(&photo),
+            None,
+            "a photo taken after the edits is not theirs"
+        );
+        let _ = fs::remove_file(old);
         let _ = fs::remove_dir_all(&root);
     }
 
