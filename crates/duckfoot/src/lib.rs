@@ -22,6 +22,7 @@ use photo_app::{Gpu, PhotoApp};
 use winit::application::ApplicationHandler;
 use winit::event::{StartCause, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
+use winit::keyboard::{Key, KeyCode, ModifiersState, PhysicalKey};
 use winit::window::{Window, WindowId};
 
 /// Wakes the event loop from another thread.
@@ -384,6 +385,8 @@ struct Shell {
     proxy: EventLoopProxy<UserEvent>,
     /// The earliest delayed repaint egui has asked for, if any.
     repaint_at: Option<Instant>,
+    /// The modifier keys held.
+    modifiers: ModifiersState,
     /// The monitor the window is on, and the system's profile for it.
     #[cfg(not(target_os = "android"))]
     monitors: monitor::Watch,
@@ -403,6 +406,7 @@ impl Shell {
             options,
             proxy,
             repaint_at: None,
+            modifiers: ModifiersState::empty(),
             #[cfg(not(target_os = "android"))]
             monitors: monitor::Watch::default(),
             #[cfg(not(target_os = "android"))]
@@ -530,9 +534,7 @@ impl Shell {
                 );
             }
             let paths = std::mem::take(&mut self.options.pending_open);
-            if !paths.is_empty() {
-                app.add_to_shelf(&gpu.gpu(), paths);
-            }
+            app.open_from_outside(paths);
             self.app = Some(app);
         }
 
@@ -622,7 +624,9 @@ impl ApplicationHandler<UserEvent> for Shell {
 
     fn exiting(&mut self, _event_loop: &ActiveEventLoop) {
         if let Some(app) = self.app.as_mut() {
-            app.shutdown();
+            if !app.quitting() {
+                app.shutdown();
+            }
         }
     }
 
@@ -632,6 +636,27 @@ impl ApplicationHandler<UserEvent> for Shell {
         else {
             return;
         };
+
+        if let WindowEvent::ModifiersChanged(m) = &event {
+            self.modifiers = m.state();
+        }
+        // egui-winit turns Ctrl+C and Ctrl+V into clipboard events, and drops the paste if
+        // the clipboard holds no text. Outside a text field they are the app's own keys.
+        if !self.egui_ctx.text_edit_focused() {
+            if let WindowEvent::KeyboardInput { event: key, .. } = &event {
+                if let Some(chord) = clipboard_chord(
+                    &key.logical_key,
+                    &key.physical_key,
+                    key.state.is_pressed(),
+                    key.repeat,
+                    self.modifiers,
+                ) {
+                    window.egui_winit.egui_input_mut().events.push(chord);
+                    window.window.request_redraw();
+                    return;
+                }
+            }
+        }
 
         let response = window.egui_winit.on_window_event(&window.window, &event);
         // egui-winit asks for a repaint on RedrawRequested too, which is the repaint itself:
@@ -644,18 +669,19 @@ impl ApplicationHandler<UserEvent> for Shell {
         }
 
         match event {
-            WindowEvent::CloseRequested | WindowEvent::Destroyed => {
+            WindowEvent::CloseRequested => {
                 #[cfg(not(target_os = "android"))]
                 save_geometry(&mut self.geometry, &window.window);
-                if !app.shutdown() && !quit_unsaved(app.error()) {
-                    // Stay open: the edits are still here, and the error says why they
-                    // could not be written.
+                if app.request_close() {
+                    event_loop.exit();
+                } else {
+                    // It asks, in the window, which must be there to be asked in.
+                    window.window.set_minimized(false);
+                    window.window.focus_window();
                     window.window.request_redraw();
-                    return;
                 }
-                app.end_session();
-                event_loop.exit();
             }
+            WindowEvent::Destroyed => event_loop.exit(),
             // Switching away is when work is most often abandoned mid-thought.
             WindowEvent::Focused(false) => {
                 #[cfg(not(target_os = "android"))]
@@ -679,7 +705,10 @@ impl ApplicationHandler<UserEvent> for Shell {
             WindowEvent::RedrawRequested => {
                 #[cfg(not(target_os = "android"))]
                 self.monitors.poll(app);
-                window.redraw(gpu, &self.egui_ctx, app)
+                window.redraw(gpu, &self.egui_ctx, app);
+                if app.quitting() {
+                    event_loop.exit();
+                }
             }
             _ => {}
         }
@@ -698,29 +727,118 @@ fn save_geometry(saved: &mut Option<geometry::Geometry>, window: &Window) {
     }
 }
 
-/// The open photo's edits could not be saved: asks whether to quit anyway. True to quit.
-/// DESIGN.md has no "are you sure" for what undo can take back; edits about to be lost
-/// for good are not that.
-#[cfg(not(target_os = "android"))]
-fn quit_unsaved(why: Option<&str>) -> bool {
-    let text = format!(
-        "The open photo's edits could not be saved{}.\n\nQuit anyway and lose them, or stay \
-         and export the photo, or free some space and try again?",
-        why.map(|w| format!(":\n\n{w}")).unwrap_or_default()
-    );
-    rfd::MessageDialog::new()
-        .set_title("Edits not saved")
-        .set_description(&text)
-        .set_level(rfd::MessageLevel::Warning)
-        .set_buttons(rfd::MessageButtons::OkCancelCustom(
-            "Quit anyway".into(),
-            "Stay".into(),
-        ))
-        .show()
-        == rfd::MessageDialogResult::Custom("Quit anyway".into())
+/// Ctrl+C or Ctrl+V (⌘ on a Mac), with whatever else is held, as the key press it is.
+fn clipboard_chord(
+    logical: &Key,
+    physical: &PhysicalKey,
+    pressed: bool,
+    repeat: bool,
+    held: ModifiersState,
+) -> Option<egui::Event> {
+    let mac = cfg!(target_os = "macos");
+    let modifiers = egui::Modifiers {
+        alt: held.alt_key(),
+        ctrl: held.control_key(),
+        shift: held.shift_key(),
+        mac_cmd: mac && held.super_key(),
+        command: if mac {
+            held.super_key()
+        } else {
+            held.control_key()
+        },
+    };
+    if !pressed || !modifiers.command {
+        return None;
+    }
+    let key = match (logical, physical) {
+        (Key::Character(c), _) if c.eq_ignore_ascii_case("c") => egui::Key::C,
+        (Key::Character(c), _) if c.eq_ignore_ascii_case("v") => egui::Key::V,
+        // A layout without Latin letters: by where they are, as other shortcuts go.
+        (Key::Character(c), _) if c.is_ascii() => return None,
+        (_, PhysicalKey::Code(KeyCode::KeyC)) => egui::Key::C,
+        (_, PhysicalKey::Code(KeyCode::KeyV)) => egui::Key::V,
+        _ => return None,
+    };
+    Some(egui::Event::Key {
+        key,
+        physical_key: None,
+        pressed,
+        repeat,
+        modifiers,
+    })
 }
 
-#[cfg(target_os = "android")]
-fn quit_unsaved(_why: Option<&str>) -> bool {
-    true
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Copy and paste of adjustments reach the app as keys, with every modifier they carry,
+    /// and nothing else is taken from egui.
+    #[test]
+    fn copy_and_paste_are_the_apps_own_keys() {
+        let main = if cfg!(target_os = "macos") {
+            ModifiersState::SUPER
+        } else {
+            ModifiersState::CONTROL
+        };
+        let code = |c| PhysicalKey::Code(c);
+        let typed = |s: &str| Key::Character(s.into());
+        let chord = |l: &Key, p, held| clipboard_chord(l, &code(p), true, false, held);
+        let is = |e: Option<egui::Event>, want: egui::Key, shift: bool, alt: bool| {
+            let Some(egui::Event::Key { key, modifiers, .. }) = e else {
+                panic!("{e:?}");
+            };
+            assert_eq!((key, modifiers.shift, modifiers.alt), (want, shift, alt));
+            assert!(modifiers.command);
+        };
+        is(
+            chord(&typed("c"), KeyCode::KeyC, main),
+            egui::Key::C,
+            false,
+            false,
+        );
+        is(
+            chord(&typed("v"), KeyCode::KeyV, main),
+            egui::Key::V,
+            false,
+            false,
+        );
+        let shift = main | ModifiersState::SHIFT;
+        is(
+            chord(&typed("V"), KeyCode::KeyV, shift),
+            egui::Key::V,
+            true,
+            false,
+        );
+        let alt = main | ModifiersState::ALT;
+        is(
+            chord(&typed("v"), KeyCode::KeyV, alt),
+            egui::Key::V,
+            false,
+            true,
+        );
+        // Cyrillic С and М are on C and V.
+        is(
+            chord(&typed("с"), KeyCode::KeyC, main),
+            egui::Key::C,
+            false,
+            false,
+        );
+        is(
+            chord(&typed("м"), KeyCode::KeyV, main),
+            egui::Key::V,
+            false,
+            false,
+        );
+        // Dvorak's J is where C is.
+        assert_eq!(chord(&typed("j"), KeyCode::KeyC, main), None);
+        assert_eq!(
+            chord(&typed("c"), KeyCode::KeyC, ModifiersState::empty()),
+            None
+        );
+        assert_eq!(
+            clipboard_chord(&typed("c"), &code(KeyCode::KeyC), false, false, main),
+            None
+        );
+    }
 }
