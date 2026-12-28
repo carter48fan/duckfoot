@@ -3631,6 +3631,7 @@ fn a_batch_writes_every_photo_and_a_cancel_stops_it_early() {
             total,
             success,
             errors,
+            ..
         } => {
             assert_eq!((total, success), (6, 6), "{errors:?}");
         }
@@ -3652,6 +3653,7 @@ fn a_batch_writes_every_photo_and_a_cancel_stops_it_early() {
             total,
             success,
             errors,
+            ..
         } => {
             assert_eq!(total, 60);
             assert!(success < 60, "a cancel stopped nothing");
@@ -4545,5 +4547,38 @@ fn closing_waits_for_an_export_and_asks_about_unsaved_edits() {
     assert!(!app.request_close());
     app.answer_quit_for_tests(true);
     assert!(app.quitting());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// An export that had to leave something out says what: a look whose file is gone, a
+/// watermark too long for the size it is written at.
+#[test]
+fn an_export_missing_its_look_or_watermark_says_so() {
+    let h = Headless::new();
+    let dir = scratch_dir("incomplete");
+    let a = dir.join("a.png");
+    image::RgbImage::new(200, 40).save(&a).unwrap();
+    let platform = FakePlatform::default();
+    let mut app = PhotoApp::with_platform(&h.gpu(), Box::new(platform.clone()));
+    h.frame(&mut app, Default::default());
+    app.add_to_shelf(&h.gpu(), vec![a.clone()]);
+    h.settle(&mut app, Duration::from_secs(30));
+    app.edit(|s| {
+        s.look.enabled = true;
+        s.look.params.path = Some(dir.join("gone.cube").to_string_lossy().into_owned());
+    });
+    let mut mark = photo_engine::watermark::Watermark::default();
+    mark.text = photo_engine::watermark::ShortText::new(&"A very long name indeed ".repeat(4));
+    mark.size = 20.0;
+    app.export_settings.watermark = Some(mark);
+    let out = dir.join("out.png");
+    platform.answer(Response::ExportImage(out.clone()));
+    settle_export(&h, &mut app);
+    assert!(out.exists());
+    let said = app.error().expect("said so");
+    assert!(
+        said.contains("gone.cube") && said.contains("watermark"),
+        "{said}"
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }

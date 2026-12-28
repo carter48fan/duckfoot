@@ -447,14 +447,14 @@ impl CutoutStudioState {
         }
         let mut shift_f = self.params.edge_shift as f32;
         if widgets::param_slider(ui, "edge shift", &mut shift_f, -10.0..=10.0, 0, 0.0)
-            .on_hover_text("Pull the edge in (negative) or push it out (positive), in pixels")
+            .on_hover_text("Pull the edge in (negative) or push it out (positive)")
             .changed()
         {
             self.params.edge_shift = shift_f.round() as i32;
             changed = true;
         }
         if widgets::param_slider(ui, "feather", &mut self.params.feather, 0.0..=10.0, 1, 1.0)
-            .on_hover_text("How soft the edge is, in pixels")
+            .on_hover_text("How soft the edge is")
             .changed()
         {
             changed = true;

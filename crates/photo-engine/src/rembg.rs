@@ -40,9 +40,10 @@ impl RembgModel {
 pub struct CutoutParams {
     /// Foreground threshold cutoff (0.05..=0.95, default 0.50).
     pub threshold: f32,
-    /// Edge feather in relative radius (0.0..=20.0 px, default 1.0).
+    /// Edge feather (0.0..=20.0, default 1.0), in pixels of a photo [`EDGE_REFERENCE`] long.
     pub feather: f32,
-    /// Edge shift (-20..=20 px, default 0: negative erodes/contracts, positive dilates/expands).
+    /// Edge shift (-20..=20, default 0: negative erodes/contracts, positive dilates/expands),
+    /// in the same pixels.
     pub edge_shift: i32,
     /// Whether to decontaminate/defringe white studio background from edge pixels (default true).
     pub defringe_white: bool,
@@ -361,17 +362,17 @@ impl RembgSession {
             *dst = (smooth * 255.0).round() as u8;
         }
 
-        if params.edge_shift != 0 {
-            morphological_shift(&mut mask_orig, params.edge_shift);
-        }
+        // As many pixels here as look the same as on the preview.
+        let scale = orig_w.max(orig_h) as f32 / EDGE_REFERENCE;
+        let shift = params.edge_shift.clamp(-30, 30) as f32 * scale;
+        morphological_shift(&mut mask_orig, shift.round() as i32);
 
         if !touchups.is_empty() {
             apply_touchups(&mut mask_orig, touchups);
         }
 
-        if params.feather >= 0.5 {
-            spatial_feather(&mut mask_orig, params.feather);
-        }
+        let feather = params.feather.clamp(0.0, 20.0) * scale;
+        spatial_feather(&mut mask_orig, feather.round() as usize);
 
         Ok(mask_orig)
     }
@@ -511,98 +512,109 @@ pub fn defringe_rgba(rgba: &mut [u8], w: u32, h: u32, bg: [u8; 3]) {
     }
 }
 
-/// Separable morphological min (erosion / contract) or max (dilation / expand).
-fn morphological_shift(mask: &mut GrayImage, shift: i32) {
-    if shift == 0 {
-        return;
-    }
-    let (w, h) = mask.dimensions();
-    if w == 0 || h == 0 {
-        return;
-    }
-    let r = shift.unsigned_abs().min(30) as usize;
-    let erode = shift < 0;
+/// The long side, in pixels, of a photo that the edge settings' pixels are pixels of: the
+/// Remove background tool's preview. On a photo written larger or smaller they grow or
+/// shrink with it, so the file has the edge that was chosen by eye.
+pub const EDGE_REFERENCE: f32 = 1400.0;
 
-    let src = mask.as_raw();
-    let mut temp = vec![0u8; (w * h) as usize];
-
-    // Pass 1: Horizontal min/max
-    for y in 0..h as usize {
-        let row_start = y * w as usize;
-        for x in 0..w as usize {
-            let x_min = x.saturating_sub(r);
-            let x_max = (x + r).min(w as usize - 1);
-            let mut val = src[row_start + x];
-            if erode {
-                for kx in x_min..=x_max {
-                    val = val.min(src[row_start + kx]);
-                }
-            } else {
-                for kx in x_min..=x_max {
-                    val = val.max(src[row_start + kx]);
-                }
-            }
-            temp[row_start + x] = val;
+/// Darken (`erode`) or lighten each sample to the least or greatest within `r` samples of it
+/// down each of `lanes` columns `len` long. Windows of doubling size, so a large radius
+/// costs little more than a small one.
+fn extreme_along(px: &mut [u8], len: usize, stride: usize, lanes: usize, r: usize, erode: bool) {
+    let pick = |a: u8, b: u8| if erode { a.min(b) } else { a.max(b) };
+    // What a sample outside the image is: it never wins.
+    let outside = if erode { 255 } else { 0 };
+    let padded = len + 2 * r;
+    let mut buf = vec![outside; padded * lanes];
+    for i in 0..len {
+        for lane in 0..lanes {
+            buf[(i + r) * lanes + lane] = px[i * stride + lane];
         }
     }
-
-    // Pass 2: Vertical min/max
-    let dst = mask.as_mut();
-    for y in 0..h as usize {
-        let y_min = y.saturating_sub(r);
-        let y_max = (y + r).min(h as usize - 1);
-        let row_start = y * w as usize;
-        for x in 0..w as usize {
-            let mut val = temp[row_start + x];
-            if erode {
-                for ky in y_min..=y_max {
-                    val = val.min(temp[ky * w as usize + x]);
-                }
-            } else {
-                for ky in y_min..=y_max {
-                    val = val.max(temp[ky * w as usize + x]);
-                }
-            }
-            dst[row_start + x] = val;
+    let window = 2 * r + 1;
+    let mut size = 1;
+    while size * 2 <= window {
+        // Row i now holds the extreme of rows i..i+size; make that i..i+2*size.
+        let (from, n) = (size * lanes, buf.len());
+        for k in 0..n - from {
+            buf[k] = pick(buf[k], buf[k + from]);
+        }
+        size *= 2;
+    }
+    for i in 0..len {
+        for lane in 0..lanes {
+            let first = buf[i * lanes + lane];
+            let last = buf[(i + window - size) * lanes + lane];
+            px[i * stride + lane] = pick(first, last);
         }
     }
 }
 
-/// Two-pass separable box blur (tent filter) across a radius of `feather` pixels.
-fn spatial_feather(mask: &mut GrayImage, feather: f32) {
-    let r = (feather.round() as usize).clamp(1, 20);
+/// Morphological min (erosion / contract) or max (dilation / expand) over a square of
+/// `shift` pixels each way.
+fn morphological_shift(mask: &mut GrayImage, shift: i32) {
     let (w, h) = (mask.width() as usize, mask.height() as usize);
-    if w == 0 || h == 0 {
+    let r = shift.unsigned_abs() as usize;
+    if r == 0 || w == 0 || h == 0 {
         return;
     }
+    let erode = shift < 0;
+    let px = mask.as_mut();
+    for row in px.chunks_exact_mut(w) {
+        extreme_along(row, w, 1, 1, r, erode);
+    }
+    // Down the columns a band of them at a time, which keeps its buffer small.
+    const BAND: usize = 64;
+    for x in (0..w).step_by(BAND) {
+        extreme_along(&mut px[x..], h, w, BAND.min(w - x), r, erode);
+    }
+}
+
+/// Two passes of a box blur (a tent filter) `r` pixels each way.
+fn spatial_feather(mask: &mut GrayImage, r: usize) {
+    let (w, h) = (mask.width() as usize, mask.height() as usize);
+    if r == 0 || w == 0 || h == 0 {
+        return;
+    }
+    // Running sums: a pixel costs the same whatever the radius.
+    let mean = |sum: u32, count: usize| ((sum + count as u32 / 2) / count as u32) as u8;
     let mut temp = vec![0u8; w * h];
+    let mut sums = vec![0u32; w];
     for _ in 0..2 {
-        let src = mask.as_raw();
-        for y in 0..h {
-            let row = y * w;
+        let px = mask.as_mut();
+        for (row, out) in px.chunks_exact(w).zip(temp.chunks_exact_mut(w)) {
+            let mut sum: u32 = row[..r.min(w)].iter().map(|&v| v as u32).sum();
             for x in 0..w {
-                let x_min = x.saturating_sub(r);
-                let x_max = (x + r).min(w - 1);
-                let mut sum = 0u32;
-                for kx in x_min..=x_max {
-                    sum += src[row + kx] as u32;
+                if x + r < w {
+                    sum += row[x + r] as u32;
                 }
-                let count = (x_max - x_min + 1) as u32;
-                temp[row + x] = ((sum + count / 2) / count) as u8;
+                if x > r {
+                    sum -= row[x - r - 1] as u32;
+                }
+                out[x] = mean(sum, (x + r).min(w - 1) - x.saturating_sub(r) + 1);
             }
         }
-        let dst = mask.as_mut();
+        sums.fill(0);
+        let add = |sums: &mut [u32], y: usize| {
+            for (s, &v) in sums.iter_mut().zip(&temp[y * w..]) {
+                *s += v as u32;
+            }
+        };
+        for y in 0..r.min(h) {
+            add(&mut sums, y);
+        }
         for y in 0..h {
-            let y_min = y.saturating_sub(r);
-            let y_max = (y + r).min(h - 1);
-            let count = (y_max - y_min + 1) as u32;
-            let row = y * w;
-            for x in 0..w {
-                let mut sum = 0u32;
-                for ky in y_min..=y_max {
-                    sum += temp[ky * w + x] as u32;
+            if y + r < h {
+                add(&mut sums, y + r);
+            }
+            if y > r {
+                for (s, &v) in sums.iter_mut().zip(&temp[(y - r - 1) * w..]) {
+                    *s -= v as u32;
                 }
-                dst[row + x] = ((sum + count / 2) / count) as u8;
+            }
+            let count = (y + r).min(h - 1) - y.saturating_sub(r) + 1;
+            for (d, &s) in px[y * w..(y + 1) * w].iter_mut().zip(&sums) {
+                *d = mean(s, count);
             }
         }
     }
@@ -641,6 +653,54 @@ fn apply_touchups(mask: &mut GrayImage, touchups: &[TouchupDab]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The fast edge filters are the plain ones: the extreme, and the mean twice over, of
+    /// every pixel within the radius that is in the image.
+    #[test]
+    fn the_edge_filters_match_their_definitions() {
+        let (w, h) = (37usize, 23usize);
+        let noise = |i: usize| ((i as u32).wrapping_mul(2_654_435_761) >> 24) as u8;
+        let mask = GrayImage::from_raw(w as u32, h as u32, (0..w * h).map(noise).collect());
+        let mask = mask.unwrap();
+        let near = |img: &GrayImage, x: usize, y: usize, rx: usize, ry: usize| -> Vec<u32> {
+            let mut out = Vec::new();
+            for yy in y.saturating_sub(ry)..=(y + ry).min(h - 1) {
+                for xx in x.saturating_sub(rx)..=(x + rx).min(w - 1) {
+                    out.push(img.get_pixel(xx as u32, yy as u32)[0] as u32);
+                }
+            }
+            out
+        };
+        let map = |img: &GrayImage, f: &dyn Fn(usize, usize) -> u32| {
+            let mut out = img.clone();
+            for y in 0..h {
+                for x in 0..w {
+                    out.put_pixel(x as u32, y as u32, image::Luma([f(x, y) as u8]));
+                }
+            }
+            out
+        };
+        for r in [1, 2, 3, 7, 30, 50] {
+            for sign in [-1, 1] {
+                let mut fast = mask.clone();
+                morphological_shift(&mut fast, sign * r as i32);
+                let plain = map(&mask, &|x, y| {
+                    let v = near(&mask, x, y, r, r).into_iter();
+                    if sign < 0 { v.min() } else { v.max() }.unwrap()
+                });
+                assert!(fast == plain, "shift {}", sign * r as i32);
+            }
+            let mean = |v: Vec<u32>| (v.iter().sum::<u32>() + v.len() as u32 / 2) / v.len() as u32;
+            let mut plain = mask.clone();
+            for _ in 0..2 {
+                plain = map(&plain, &|x, y| mean(near(&plain, x, y, r, 0)));
+                plain = map(&plain, &|x, y| mean(near(&plain, x, y, 0, r)));
+            }
+            let mut fast = mask.clone();
+            spatial_feather(&mut fast, r);
+            assert!(fast == plain, "feather {r}");
+        }
+    }
 
     #[test]
     fn test_find_model_resolves_custom_path() {

@@ -137,6 +137,7 @@ impl PhotoApp {
             total,
             success,
             mut errors,
+            warnings,
         }) = finished
         else {
             // The worker does not wake the event loop; look again shortly, rather than
@@ -165,6 +166,14 @@ impl PhotoApp {
         match outcome {
             Some(Ok(())) => {
                 self.platform.export_completed(&path);
+                if !warnings.is_empty() {
+                    let notes: Vec<String> = warnings.into_iter().map(|(_, n)| n).collect();
+                    self.error = Some(format!(
+                        "Exported {}, but {}",
+                        file_name(&path),
+                        some_of(&notes)
+                    ));
+                }
                 if let Some(source) = source {
                     self.exported_copy(&source, &stack);
                 }
@@ -198,6 +207,7 @@ impl PhotoApp {
             total,
             success,
             errors,
+            warnings,
         }) = queue.take_finished()
         {
             if success + errors.len() < total {
@@ -211,20 +221,30 @@ impl PhotoApp {
             } else {
                 self.set_status(format!("Batch export: {success} of {total} written"));
             }
-            if !errors.is_empty() {
-                // Named, and kept up until dismissed: which photos to look at again.
-                let named: Vec<String> = errors
+            // Named, and kept up until dismissed: which photos to look at again.
+            let named = |list: &[(PathBuf, String)]| {
+                let list: Vec<String> = list
                     .iter()
                     .map(|(path, e)| match path.file_name() {
                         Some(_) => format!("{} ({e})", file_name(path)),
                         None => e.clone(),
                     })
                     .collect();
-                self.error = Some(format!(
+                some_of(&list)
+            };
+            let mut said = Vec::new();
+            if !errors.is_empty() {
+                said.push(format!(
                     "{} of {total} not exported: {}",
                     errors.len(),
-                    some_of(&named)
+                    named(&errors)
                 ));
+            }
+            if !warnings.is_empty() {
+                said.push(format!("Exported incomplete: {}", named(&warnings)));
+            }
+            if !said.is_empty() {
+                self.error = Some(said.join("\n"));
             }
         } else if queue.is_running() {
             // The worker does not wake the event loop; keep the progress bar moving.

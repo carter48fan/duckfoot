@@ -1173,7 +1173,7 @@ impl PhotoApp {
                 (1400, 1400)
             };
 
-            let scale = 1400.0 / (crop_w.max(crop_h) as f32).max(1.0);
+            let scale = photo_engine::rembg::EDGE_REFERENCE / (crop_w.max(crop_h) as f32).max(1.0);
             let target_size = if scale < 1.0 {
                 Some((
                     ((crop_w as f32 * scale).round() as u32).max(1),
