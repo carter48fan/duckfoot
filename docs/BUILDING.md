@@ -16,7 +16,7 @@ git clone <this repo> && cd duckfoot
 cargo run --release -- ~/Pictures/some-photo.ARW
 ```
 
-Or launch empty and use **Open RAW…** in the top bar:
+Or launch empty and click the middle of the window:
 
 ```bash
 cargo run --release
@@ -110,9 +110,11 @@ cargo run --release -- ~/Pictures/DSC08450.ARW
 RUST_LOG=debug ./target/release/duckfoot
 ```
 
-You can also **drag a RAW file onto the window**.
+You can also **drag photos onto the window**.
 
 ### Supported files
+
+JPEG, PNG, TIFF and WebP, HEIC with the `heif` feature, and RAW:
 
 `.cr2 .cr3 .nef .nrw .arw .srf .sr2 .dng .orf .rw2 .raf .pef .raw`, and (accepted, not yet
 tried on real files) `.srw .mrw .crw .3fr .fff .erf .dcr .dcs .kdc .mef .mos .iiq .rwl .ori`
@@ -151,7 +153,7 @@ Categories=Graphics;Photography;
 MimeType=image/x-sony-arw;image/x-canon-cr3;image/x-adobe-dng;
 ```
 
-### Android — builds in CI, not yet verified on a device
+### Android — builds in CI; try each release on a device
 
 `crates/duckfoot-android` is the entry point (`android_main`) and `android/` is the Gradle
 project around it: a small Java `NativeActivity` subclass for the system file picker,
@@ -177,11 +179,12 @@ How it differs from the desktop, for now:
   Android hands out documents, not paths, so a picked photo is copied into the app's
   private library and edited there, its sidecar beside the copy. Once a photo is
   exported its copy has done its job: it is deleted, sidecar and all, as soon as another
-  photo replaces it (or on the next launch, if the app closed with it open), so the
-  editor never turns into a second gallery. A photo never exported keeps its copy, and
+  photo replaces it, so the editor never turns into a second gallery. A photo never
+  exported, or edited since it was, keeps its copy, and
   picking it again brings its edits back. **⋯ → Photo info & storage** shows what those
   copies take up and deletes them.
-- **Exports go to `Pictures/Duckfoot`**, where the gallery shows them. There is no save
+- **Exports go to `Pictures/Duckfoot`**, where the gallery shows them; presets, and formats
+  Android does not know for a picture, to `Download/Duckfoot`. There is no save
   dialog.
 - **Back** closes the crop tool or an open dialog first, then sends the app to the
   background. Backgrounding keeps the photo, stack and undo history.

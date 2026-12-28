@@ -4,7 +4,7 @@
 //!     cargo run --release -p photo-app --example screenshot -- out.png 412x892 [photo] [tab] [module] [tour step]
 //!
 //! Sizes are in points and drawn at 2 pixels per point, as a phone would. `tab` is
-//! library, presets, edit, export or none, and picks the phone layout's sheet;
+//! library, looks, tools, export or none, and picks the phone layout's sheet;
 //! `module` is a module's title, as in the Edit sheet ("exposure", "tone curve"…), or `-`;
 //! `tour step` shows the phone tour at that step (from 0).
 //! Needs a Vulkan driver; Mesa's software one (lavapipe) is enough.

@@ -19,7 +19,7 @@ The window has five parts:
 
 - **Top bar**: the view tools (crop, before / after, clipping), zoom, undo and redo, and
   **Export** to save a finished copy. The Duckfoot logo at its left end is the app's menu:
-  Open RAW…, Add photos…, Add a folder…, Cutout, Help, the shortcuts and Preferences.
+  Open photo…, Add photos…, Add a folder…, Cutout, Help, the shortcuts and Preferences.
 - **Photo**: the big picture in the middle.
 - **Shelf**: the row of small pictures under the photo. Click one to open it.
 - **Editing panel**: everything on the right. This is where you change how the photo looks.
@@ -44,7 +44,7 @@ That's it. Your edits are saved on their own as you go.
 
 ## Bringing photos in
 
-- **Open RAW…** in the menu under the Duckfoot logo opens one photo.
+- **Open photo…** in the menu under the Duckfoot logo opens one photo.
 - **Drag and drop**: drag photos from your file manager onto the Duckfoot window. They are
   added to your shelf, and the first one opens.
 - **The + at the right end of the shelf** adds photos (**Add photos…**) or a whole folder
@@ -177,12 +177,11 @@ Shot a whole set in the same light? Edit one, then reuse it. These buttons are a
 bottom of the editing panel:
 
 - **Copy** remembers this photo's edits. **Paste** puts them on the photo that's open.
-- **Modules…** chooses *which* edits Copy and Paste carry. For example, you might copy
-  the colour but not the exposure.
-- **Previous** gives this photo the same edits as the photo you had open before it.
-- **Paste to all** puts the copied edits on every photo on the shelf. If you change your
-  mind, the same button becomes **Undo paste**.
 - **Reset all** clears every edit on this photo.
+- **⋯** beside them has the rest: *which* edits a paste carries (the colour but not the
+  exposure, for example), the same edits as the **previous** photo you had open, and
+  **Paste to all**, which puts the copied edits on every photo on the shelf. If you change
+  your mind, the same place then has **Undo paste to all**.
 
 Pasting never changes a photo's crop or rotation. Each photo keeps its own framing.
 
@@ -212,6 +211,11 @@ The line above **Save** shows what an export will make. Click it to change the s
 **Export Batch**. You can save several versions of each (a large one and a small one, for
 example) and choose how the new files are named.
 
+If a photo could not be exported, or had to go without something (a look whose file is
+gone, a watermark that does not fit), a message names it. An export is never written over
+the photo it was made from: a JPEG exported as a JPEG is offered a name ending in
+**-edited**.
+
 ## Cutting out a background
 
 **Cutout…** in the app menu (the Duckfoot logo at the top left) opens Cutout Studio. It finds the main subject (a person or a
@@ -233,6 +237,11 @@ Shortcuts don't fire while you're typing in a box, such as Search.
 
 ## If something goes wrong
 
+- **Duckfoot closed by itself, and now opens with no pictures showing.** In case one of
+  your photos was the cause, it lists them without opening any. Click **load photos** in the
+  message at the bottom to carry on as before, or click just the one you want.
+- **A second Duckfoot window starts empty.** Two open at once would overwrite each other's
+  shelf and settings, so only the first one keeps them. Edits to photos are saved in both.
 - **A photo won't open.** The bar at the bottom of the window gives the file name and a
   reason. Some very new or unusual cameras aren't supported yet.
 - **Everything looks wrong after an edit.** Press **Ctrl+Z** until it's right, or click
