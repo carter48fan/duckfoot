@@ -190,16 +190,43 @@ pub fn set_fallback_dir(dir: PathBuf) {
     let _ = FALLBACK_DIR.set(dir);
 }
 
-/// The fallback sidecar for `raw_path`, if there is a fallback folder. The name is the
-/// FNV-1a hash of the path's bytes: stable across runs and builds, unlike `std`'s hasher.
+/// How much of a photo names it, with its size: the header, whose capture time tells two
+/// frames of one camera apart even where their sizes agree (uncompressed RAWs).
+const FINGERPRINT_BYTES: u64 = 64 * 1024;
+
+/// The fallback sidecar for `raw_path`, if there is a fallback folder. Named from the
+/// path *and* the photo behind it (its size and header): every card mounts at the same
+/// place and counts from the same IMG_0001, so a path alone would put one card's edits on
+/// another card's photo. FNV-1a: stable across runs and builds, unlike `std`'s hasher.
 pub fn fallback_sidecar_path(raw_path: &Path) -> Option<PathBuf> {
-    let dir = FALLBACK_DIR.get()?;
+    fallback_path_in(FALLBACK_DIR.get()?, raw_path)
+}
+
+fn fallback_path_in(dir: &Path, raw_path: &Path) -> Option<PathBuf> {
+    use std::io::Read;
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
-    for b in raw_path.as_os_str().as_encoded_bytes() {
-        h ^= u64::from(*b);
-        h = h.wrapping_mul(0x0100_0000_01b3);
-    }
+    let mut eat = |bytes: &[u8]| {
+        for b in bytes {
+            h ^= u64::from(*b);
+            h = h.wrapping_mul(0x0100_0000_01b3);
+        }
+    };
+    eat(raw_path.as_os_str().as_encoded_bytes());
+    // A photo that cannot be read cannot be told from another: no fallback for it.
+    let file = fs::File::open(crate::copies::source_file(raw_path)).ok()?;
+    eat(&file.metadata().ok()?.len().to_le_bytes());
+    let mut head = Vec::new();
+    file.take(FINGERPRINT_BYTES).read_to_end(&mut head).ok()?;
+    eat(&head);
     Some(dir.join(format!("{h:016x}.{SIDECAR_EXT}")))
+}
+
+/// The fallback sidecar `raw_path` has, if any. Most people have none at all, and then
+/// the photo is not read to work out its name.
+fn existing_fallback(raw_path: &Path) -> Option<PathBuf> {
+    let dir = FALLBACK_DIR.get()?;
+    fs::read_dir(dir).ok()?.next()?.ok()?;
+    fallback_path_in(dir, raw_path).filter(|p| p.is_file())
 }
 
 /// Whether `e` is the folder refusing the write (rather than, say, a full disk, which the
@@ -215,23 +242,29 @@ fn not_writable_here(e: &anyhow::Error) -> bool {
     })
 }
 
-/// Locates an existing sidecar file beside the photo, checking the primary
-/// (`<raw_path>.duckfoot`) first, then the legacy `<stem>.duckfoot`.
+/// Locates a photo's sidecar: beside it (`<raw_path>.duckfoot`, then the legacy
+/// `<stem>.duckfoot`), or in the fallback folder. A fallback is only left while the
+/// photo's own folder refuses writes (a successful write there removes it), so where both
+/// exist it holds the later edits, unless the one beside the photo has since been changed
+/// elsewhere.
 ///
 /// The legacy name is only ever a RAW's: a camera writing RAW+JPEG gives both files the
 /// same stem, and the JPEG must not pick up the RAW's edits.
 pub fn find_sidecar(raw_path: &Path) -> Option<PathBuf> {
-    let primary = sidecar_path(raw_path);
-    if primary.is_file() {
-        return Some(primary);
+    let beside = Some(sidecar_path(raw_path))
+        .filter(|p| p.is_file())
+        .or_else(|| {
+            (!crate::is_raster_path(raw_path))
+                .then(|| sidecar_stem_path(raw_path))
+                .filter(|p| p.is_file())
+        });
+    let fallback = existing_fallback(raw_path);
+    let modified = |p: &Path| fs::metadata(p).and_then(|m| m.modified()).ok();
+    match (beside, fallback) {
+        (Some(b), Some(f)) if modified(&b) > modified(&f) => Some(b),
+        (_, Some(f)) => Some(f),
+        (b, None) => b,
     }
-    if !crate::is_raster_path(raw_path) {
-        let stem = sidecar_stem_path(raw_path);
-        if stem.is_file() {
-            return Some(stem);
-        }
-    }
-    fallback_sidecar_path(raw_path).filter(|p| p.is_file())
 }
 
 /// Reads the sidecar beside `raw_path`: `Ok(None)` if there is none, `Err` if there is
@@ -310,17 +343,19 @@ pub fn write_sidecar(raw_path: &Path, data: &SidecarData) -> Result<PathBuf> {
     };
     let json =
         serde_json::to_string_pretty(&data).context("failed to serialize sidecar data to JSON")?;
-    let fallback = fallback_sidecar_path(raw_path);
     match crate::fsio::atomic_write_bytes(&target, json.as_bytes()) {
         Ok(()) => {
             // Its folder takes writes again: the fallback copy, now older, goes.
-            if let Some(f) = fallback.filter(|f| f.is_file()) {
+            if let Some(f) = existing_fallback(raw_path) {
                 let _ = fs::remove_file(f);
             }
             Ok(target)
         }
-        Err(e) if not_writable_here(&e) && fallback.is_some() => {
-            let f = fallback.expect("checked");
+        Err(e) if not_writable_here(&e) => {
+            let Some(f) = fallback_sidecar_path(raw_path) else {
+                return Err(e)
+                    .with_context(|| format!("failed to write sidecar {}", target.display()));
+            };
             if let Some(dir) = f.parent() {
                 fs::create_dir_all(dir)?;
             }
@@ -477,6 +512,53 @@ mod tests {
         assert_eq!(load_sidecar(&raw).unwrap().unwrap().exposure.params.ev, 1.1);
         let _ = fs::remove_dir_all(&root);
     }
+
+    /// A fallback newer than the sidecar beside the photo is the one read, and another
+    /// photo at the same path never gets it.
+    #[test]
+    fn a_fallback_is_the_photos_own_and_the_newest_wins() {
+        let root = std::env::temp_dir().join(format!("duckfoot-fallback2-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        set_fallback_dir(root.join("store"));
+        // Another test of this process may have set it first.
+        let store = FALLBACK_DIR.get().unwrap();
+        fs::create_dir_all(store).unwrap();
+        let photo = root.join("DSC0001.dng");
+        fs::write(&photo, b"card one").unwrap();
+        let with_ev = |ev: f32| {
+            let mut stack = PhotoStack::default();
+            stack.exposure.params.ev = ev;
+            serde_json::to_vec(&SidecarData {
+                stack: Some(stack),
+                ..Default::default()
+            })
+            .unwrap()
+        };
+        let ev = |p: &Path| load_sidecar(p).unwrap().map(|s| s.exposure.params.ev);
+        // Edited while the card could be written, then again once it could not.
+        fs::write(sidecar_path(&photo), with_ev(0.25)).unwrap();
+        let fallback = fallback_sidecar_path(&photo).unwrap();
+        fs::write(&fallback, with_ev(2.0)).unwrap();
+        assert_eq!(ev(&photo), Some(2.0), "the newer edits are the ones read");
+        // Changed since on another computer.
+        let later = std::time::SystemTime::now() + std::time::Duration::from_secs(60);
+        fs::File::options()
+            .write(true)
+            .open(sidecar_path(&photo))
+            .unwrap()
+            .set_modified(later)
+            .unwrap();
+        assert_eq!(ev(&photo), Some(0.25));
+        // The next card, at the same path.
+        fs::remove_file(sidecar_path(&photo)).unwrap();
+        assert_eq!(ev(&photo), Some(2.0));
+        fs::write(&photo, b"card two").unwrap();
+        assert_eq!(ev(&photo), None, "another card's edits");
+        let _ = fs::remove_file(fallback);
+        let _ = fs::remove_dir_all(&root);
+    }
+
     use crate::curve::CurveNode;
     use crate::params::{Crop, Geometry, Module, WhiteBalance};
 
