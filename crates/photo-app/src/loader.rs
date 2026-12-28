@@ -26,8 +26,8 @@ use std::time::Instant;
 
 use photo_engine::{
     decode_jpeg_scaled, decode_raster, decode_raw, is_raster_path, load_embedded_preview,
-    raster_orientation, upload_cfa, upload_raster, CfaImage, Geometry, Preview, RasterImage,
-    UploadPool, UploadedImage,
+    raster_orientation, upload_cfa, upload_raster, CfaImage, Geometry, PhotoStack, Preview,
+    RasterImage, UploadPool, UploadedImage,
 };
 
 /// Long side of a thumbnail, in pixels. A tile is 112×70 points; this covers it at 2×.
@@ -90,6 +90,16 @@ pub enum Done {
         /// The .xmp sidecar could not be kept in step.
         xmp_error: Option<String>,
     },
+    /// A [`FileJob::Paste`] done.
+    Pasted {
+        path: PathBuf,
+        result: Result<Box<Pasted>, String>,
+    },
+    /// A [`FileJob::Unpaste`] done: whether the photo still has a sidecar.
+    Unpasted {
+        path: PathBuf,
+        result: Result<Unpasted, String>,
+    },
     /// A [`FileJob::Fence`] passed.
     Fenced,
     /// The library's photos once `deleted` are gone, and what could not be deleted.
@@ -107,6 +117,15 @@ pub enum Done {
         /// Boxed: it is most of the variant, which every other one would be sized to.
         info: Option<Box<photo_engine::PhotoInfo>>,
     },
+}
+
+/// What became of taking a paste back off a photo.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Unpasted {
+    /// Its edits are as they were; whether it still has a sidecar.
+    Restored { has_sidecar: bool },
+    /// Edited since, so left as it is.
+    EditedSince,
 }
 
 enum Decoded {
@@ -159,8 +178,29 @@ pub enum FileJob {
         change: MetadataChange,
         xmp: bool,
     },
+    /// Change a shelved photo's edits on disk, as pasting onto all of them does, in turn
+    /// with the marks being written.
+    Paste {
+        path: PathBuf,
+        paste: StackChange,
+    },
+    /// Take a paste back off a photo, unless it has been edited since.
+    Unpaste(Pasted),
     /// Answers once every job sent before it is done.
     Fence(mpsc::Sender<()>),
+}
+
+/// What a paste makes of a photo's edits.
+pub type StackChange = Arc<dyn Fn(&PhotoStack) -> PhotoStack + Send + Sync>;
+
+/// A photo pasted onto: what it takes to take the paste back off it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Pasted {
+    pub path: PathBuf,
+    /// Its edits before, or `None` if it had none saved.
+    pub before: Option<PhotoStack>,
+    /// Its edits after, as they are on disk.
+    pub after: PhotoStack,
 }
 
 /// A change to a photo's marks, applied once in memory and once to what is on disk.
@@ -268,6 +308,20 @@ impl FileJob {
                     xmp_error: None,
                 });
             }
+            FileJob::Paste { path, .. } => {
+                let path = path.clone();
+                return Box::new(move |reason| Done::Pasted {
+                    path,
+                    result: Err(reason),
+                });
+            }
+            FileJob::Unpaste(pasted) => {
+                let path = pasted.path.clone();
+                return Box::new(move |reason| Done::Unpasted {
+                    path,
+                    result: Err(reason),
+                });
+            }
             FileJob::Fence(_) => return Box::new(|_| Done::Fenced),
         };
         Box::new(move |reason| match job {
@@ -288,6 +342,54 @@ impl FileJob {
             },
         })
     }
+}
+
+fn paste_onto(path: &Path, paste: &dyn Fn(&PhotoStack) -> PhotoStack) -> anyhow::Result<Pasted> {
+    // An unedited photo's own edits are the camera's orientation.
+    let mut unedited = PhotoStack::for_path(path);
+    unedited.geometry = photo_engine::file_orientation(&photo_engine::copies::source_file(path));
+    // The marks another application left are not lost to the sidecar made here.
+    let marks = crate::ShelfFacts::read(path).metadata;
+    let new = photo_engine::find_sidecar(path).is_none();
+    let mut before = None;
+    photo_engine::update_sidecar(path, |data| {
+        before = data.stack.clone();
+        data.stack = Some(paste(before.as_ref().unwrap_or(&unedited)));
+        if new {
+            data.metadata = marks;
+        }
+    })?;
+    // As it reads back, which is what taking the paste off compares with.
+    let after = photo_engine::load_sidecar(path)?
+        .ok_or_else(|| anyhow::anyhow!("{} was not written", path.display()))?;
+    Ok(Pasted {
+        path: path.to_path_buf(),
+        before,
+        after,
+    })
+}
+
+/// Puts back only the edits: what else the sidecar holds (marks and snapshots made since
+/// the paste) stays. A sidecar left holding nothing goes, as there was none before.
+fn take_paste_off(pasted: &Pasted) -> anyhow::Result<Unpasted> {
+    let path = &pasted.path;
+    if photo_engine::load_sidecar(path)?.as_ref() != Some(&pasted.after) {
+        return Ok(Unpasted::EditedSince);
+    }
+    let mut empty = false;
+    let file = photo_engine::update_sidecar(path, |data| {
+        data.stack = pasted.before.clone();
+        empty = pasted.before.is_none()
+            && data.metadata == photo_engine::AssetMetadata::default()
+            && data.snapshots.is_empty()
+            && data.history.is_empty();
+    })?;
+    if empty {
+        std::fs::remove_file(file)?;
+    }
+    Ok(Unpasted::Restored {
+        has_sidecar: photo_engine::find_sidecar(path).is_some(),
+    })
 }
 
 fn run_file_job(job: FileJob, scan: &ScanProgress) -> Done {
@@ -314,6 +416,20 @@ fn run_file_job(job: FileJob, scan: &ScanProgress) -> Done {
                 path,
                 result,
                 xmp_error,
+            }
+        }
+        FileJob::Paste { path, paste } => {
+            let result = paste_onto(&path, &*paste).map(Box::new).map_err(|e| {
+                log::warn!("paste onto {}: {e:#}", path.display());
+                format!("{e:#}")
+            });
+            Done::Pasted { path, result }
+        }
+        FileJob::Unpaste(pasted) => {
+            let result = take_paste_off(&pasted).map_err(|e| format!("{e:#}"));
+            Done::Unpasted {
+                path: pasted.path,
+                result,
             }
         }
         FileJob::Shelf(path) => Done::Shelf(crate::ShelfFacts::read(&path)),

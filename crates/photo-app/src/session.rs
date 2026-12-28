@@ -138,7 +138,13 @@ impl PhotoApp {
     /// not be written anywhere (the error says why): the shell then asks before quitting,
     /// and the session is left open (it is marked unclean) unless the user goes anyway.
     pub fn shutdown(&mut self) -> bool {
-        self.await_metadata_writes(None);
+        if !self.await_metadata_writes(None) {
+            self.error = Some(format!(
+                "The edits and marks of {} photos are still being written",
+                self.metadata_writes.len()
+            ));
+            return false;
+        }
         if !self.flush() {
             return false;
         }
@@ -206,16 +212,29 @@ impl PhotoApp {
         self.bump_shelf_epoch();
     }
 
-    /// Waits (a few seconds at most) for marks still being written to `path`'s sidecar,
-    /// or to any photo's if `None`: before a photo is opened, whose sidecar this thread
-    /// then reads and writes, and before quitting.
-    pub(crate) fn await_metadata_writes(&mut self, path: Option<&Path>) {
-        let waiting = match path {
-            Some(p) => self.metadata_writes.contains_key(p),
-            None => !self.metadata_writes.is_empty(),
+    /// Waits for marks and pastes still being written to `path`'s sidecar, or to any
+    /// photo's if `None`: before a photo is opened, whose sidecar this thread then reads
+    /// and writes, and before quitting, which would drop them. False if they were not done
+    /// in time (a few seconds for one photo, a minute before quitting).
+    pub(crate) fn await_metadata_writes(&mut self, path: Option<&Path>) -> bool {
+        let (waiting, seconds) = match path {
+            Some(p) => (self.metadata_writes.contains_key(p), 10),
+            None => (!self.metadata_writes.is_empty(), 60),
         };
-        if waiting && !self.loader.fence(std::time::Duration::from_secs(5)) {
-            log::warn!("marks were still being written after 5 s");
+        let done = !waiting || self.loader.fence(std::time::Duration::from_secs(seconds));
+        if !done {
+            log::warn!("sidecars were still being written after {seconds} s");
+        }
+        done
+    }
+
+    /// One of the writes to `path`'s sidecar queued on the file thread has been answered.
+    fn sidecar_write_done(&mut self, path: &Path) {
+        if let Some(n) = self.metadata_writes.get_mut(path) {
+            *n -= 1;
+            if *n == 0 {
+                self.metadata_writes.remove(path);
+            }
         }
     }
 
@@ -226,12 +245,7 @@ impl PhotoApp {
         result: Result<photo_engine::AssetMetadata, String>,
         xmp_error: Option<String>,
     ) {
-        if let Some(n) = self.metadata_writes.get_mut(&path) {
-            *n -= 1;
-            if *n == 0 {
-                self.metadata_writes.remove(&path);
-            }
-        }
+        self.sidecar_write_done(&path);
         let last = !self.metadata_writes.contains_key(&path);
         match result {
             Ok(metadata) => {
@@ -414,7 +428,7 @@ impl PhotoApp {
         }
         self.clipboard_stack = Some(self.stack.clone());
         // A new look on the clipboard: the last paste to all is settled.
-        self.bulk_paste_undo = None;
+        self.bulk_paste.take_if(|b| b.waiting == 0);
         self.set_status(format!(
             "Copied adjustments (paste carries {})",
             self.paste_set.describe()
@@ -476,89 +490,162 @@ impl PhotoApp {
         self.previous_photo.is_some() && self.can_edit()
     }
 
-    /// Paste onto every photo on the shelf. Each keeps its own framing, the open photo
-    /// takes the paste as an undoable edit, and the sidecars it replaced are kept so the
-    /// whole paste can be taken back with [`Self::undo_paste_to_all`].
+    /// Paste the copied adjustments onto every photo on the shelf. The open one's are
+    /// pasted here; the others' sidecars are written on the file thread, which says when
+    /// they are done (the notice, and its undo).
     pub fn paste_to_all_in_shelf(&mut self) {
         let Some(copied) = self.clipboard_stack.clone() else {
             self.set_status("Clipboard is empty");
             return;
         };
-        let mut before = Vec::new();
-        let mut count = 0;
-        let mut failed = Vec::new();
+        if self.bulk_paste.as_ref().is_some_and(|b| b.waiting > 0) {
+            self.set_status("Still pasting onto the last lot");
+            return;
+        }
+        let mut bulk = BulkPaste::default();
+        let set = self.paste_set.clone();
+        let paste: loader::StackChange =
+            std::sync::Arc::new(move |own: &PhotoStack| set.apply(&copied, own));
         let paths: Vec<PathBuf> = self.shelf.iter().map(|it| it.path.clone()).collect();
         for path in paths {
             if self.loaded_path.as_ref() == Some(&path) {
-                let pasted = self.pasted_onto(&copied, &self.stack);
+                let pasted = paste(&self.stack);
                 if pasted != self.stack {
                     self.history.checkpoint(&self.stack);
-                    self.stack = pasted;
+                    bulk.done.push(loader::Pasted {
+                        path,
+                        before: Some(std::mem::replace(&mut self.stack, pasted.clone())),
+                        after: pasted,
+                    });
                     self.needs_render = true;
+                } else {
+                    bulk.unchanged += 1;
                 }
-                count += 1;
                 continue;
             }
-            let sidecar = photo_engine::sidecar_path(&path);
-            let previous = std::fs::read(&sidecar).ok();
-            let result = photo_engine::update_sidecar(&path, |data| {
-                let own = data.stack.clone().unwrap_or_else(|| PhotoStack {
-                    geometry: photo_engine::file_orientation(&photo_engine::copies::source_file(
-                        &path,
-                    )),
-                    ..PhotoStack::for_path(&path)
-                });
-                data.stack = Some(self.pasted_onto(&copied, &own));
+            bulk.waiting += 1;
+            *self.metadata_writes.entry(path.clone()).or_default() += 1;
+            self.loader.file_job(loader::FileJob::Paste {
+                path,
+                paste: paste.clone(),
             });
-            match result {
-                Ok(_) => {
-                    before.push((path.clone(), previous));
-                    if let Some(item) = self.shelf.get_mut(&path) {
-                        item.has_sidecar = true;
-                    }
-                    count += 1;
-                }
-                Err(_) => failed.push(file_name(&path)),
-            }
         }
-        self.bulk_paste_undo = Some(before);
-        if failed.is_empty() {
-            self.set_status_undoable(
-                format!("Pasted onto {count} photos"),
-                NoticeAction::PasteToAll,
-            );
-        } else {
+        if bulk.waiting > 0 {
+            self.set_status(format!("Pasting onto {} photos…", bulk.waiting));
+        }
+        self.bulk_paste = Some(bulk);
+        self.bulk_paste_finished();
+    }
+
+    /// One photo of a paste to all, written (or not) on the file thread.
+    pub(crate) fn pasted(&mut self, path: PathBuf, result: Result<Box<loader::Pasted>, String>) {
+        self.sidecar_write_done(&path);
+        if result.is_ok() {
+            if let Some(item) = self.shelf.get_mut(&path) {
+                item.has_sidecar = true;
+            }
+            self.bump_shelf_epoch();
+        }
+        let Some(bulk) = &mut self.bulk_paste else {
+            return;
+        };
+        bulk.waiting = bulk.waiting.saturating_sub(1);
+        match result {
+            Ok(pasted) => bulk.done.push(*pasted),
+            Err(e) => bulk.failed.push(format!("{} ({e})", file_name(&path))),
+        }
+        self.bulk_paste_finished();
+    }
+
+    /// Say how the paste to all went, once every photo has answered.
+    fn bulk_paste_finished(&mut self) {
+        let Some(bulk) = self.bulk_paste.as_mut().filter(|b| b.waiting == 0) else {
+            return;
+        };
+        let count = bulk.done.len() + bulk.unchanged;
+        let failed = std::mem::take(&mut bulk.failed);
+        self.set_status_undoable(
+            format!("Pasted onto {count} photos"),
+            NoticeAction::PasteToAll,
+        );
+        if !failed.is_empty() {
             self.error = Some(format!(
-                "Pasted onto {count} photos; could not write {}",
-                failed.join(", ")
+                "Pasted onto {count} photos; could not paste onto {}",
+                some_of(&failed)
             ));
         }
     }
 
-    /// Put back every sidecar the last paste to all replaced.
+    /// Take the last paste to all back off every photo not edited since. Only the edits go
+    /// back: marks and snapshots made after the paste stay.
     pub fn undo_paste_to_all(&mut self) {
-        let Some(before) = self.bulk_paste_undo.take() else {
+        let Some(bulk) = self.bulk_paste.take_if(|b| b.waiting == 0) else {
             return;
         };
-        let count = before.len();
-        for (path, previous) in before {
-            let sidecar = photo_engine::sidecar_path(&path);
-            let restored = match previous {
-                Some(bytes) => photo_engine::fsio::atomic_write_bytes(&sidecar, &bytes),
-                None => std::fs::remove_file(&sidecar).map_err(anyhow::Error::from),
-            };
-            if restored.is_err() {
-                self.error = Some(format!("Could not restore {}", file_name(&sidecar)));
+        let mut undo = BulkUndo::default();
+        for pasted in bulk.done {
+            if self.loaded_path.as_ref() == Some(&pasted.path) {
+                if self.stack == pasted.after {
+                    self.history.checkpoint(&self.stack);
+                    self.stack = pasted.before.unwrap_or_else(|| self.baseline.clone());
+                    self.needs_render = true;
+                    undo.restored += 1;
+                } else {
+                    undo.edited_since += 1;
+                }
+                continue;
             }
-            if let Some(item) = self.shelf.get_mut(&path) {
-                item.has_sidecar = find_sidecar(&path).is_some();
-            }
+            undo.waiting += 1;
+            *self.metadata_writes.entry(pasted.path.clone()).or_default() += 1;
+            self.loader.file_job(loader::FileJob::Unpaste(pasted));
         }
-        self.set_status(format!("Took the paste back off {count} photos"));
+        self.bulk_undo = Some(undo);
+        self.bulk_undo_finished();
+    }
+
+    /// One photo of taking a paste to all back, done on the file thread.
+    pub(crate) fn unpasted(&mut self, path: PathBuf, result: Result<loader::Unpasted, String>) {
+        self.sidecar_write_done(&path);
+        if let Ok(loader::Unpasted::Restored { has_sidecar }) = &result {
+            if let Some(item) = self.shelf.get_mut(&path) {
+                item.has_sidecar = *has_sidecar;
+            }
+            self.bump_shelf_epoch();
+        }
+        let Some(undo) = &mut self.bulk_undo else {
+            return;
+        };
+        undo.waiting = undo.waiting.saturating_sub(1);
+        match result {
+            Ok(loader::Unpasted::Restored { .. }) => undo.restored += 1,
+            Ok(loader::Unpasted::EditedSince) => undo.edited_since += 1,
+            Err(e) => undo.failed.push(format!("{} ({e})", file_name(&path))),
+        }
+        self.bulk_undo_finished();
+    }
+
+    fn bulk_undo_finished(&mut self) {
+        let Some(undo) = self.bulk_undo.take_if(|u| u.waiting == 0) else {
+            return;
+        };
+        let mut said = format!("Took the paste back off {} photos", undo.restored);
+        if undo.edited_since > 0 {
+            said.push_str(&format!(
+                "; {} edited since were left as they are",
+                undo.edited_since
+            ));
+        }
+        self.set_status(said);
+        if !undo.failed.is_empty() {
+            self.error = Some(format!(
+                "Could not take the paste back off {}",
+                some_of(&undo.failed)
+            ));
+        }
     }
 
     pub fn can_undo_paste_to_all(&self) -> bool {
-        self.bulk_paste_undo.is_some()
+        self.bulk_paste.as_ref().is_some_and(|b| b.waiting == 0)
     }
 
     pub fn add_to_shelf(&mut self, gpu: &Gpu, paths: Vec<PathBuf>) {
@@ -593,7 +680,16 @@ impl PhotoApp {
         let copy = photo_engine::copies::next_copy(of, |p| self.shelf.contains(p));
         let (stack, metadata) = match photo_engine::load_sidecar_full(of) {
             Ok(Some(data)) => (data.stack, data.metadata),
-            _ => (None, photo_engine::AssetMetadata::default()),
+            Ok(None) => (
+                None,
+                photo_engine::xmp::seed_metadata(&photo_engine::copies::source_file(of))
+                    .unwrap_or_default(),
+            ),
+            // Its edits cannot be read, so they cannot be copied either.
+            Err(e) => {
+                self.error = Some(format!("Could not make a copy of {}: {e:#}", file_name(of)));
+                return;
+            }
         };
         // An unedited photo's copy starts from the camera's orientation, as it would.
         let stack = stack.unwrap_or_else(|| PhotoStack {
@@ -907,7 +1003,10 @@ impl PhotoApp {
 
     /// Point every control at `path`: its sidecar's stack, or defaults.
     pub(crate) fn begin_editing(&mut self, path: &Path) {
-        self.await_metadata_writes(Some(path));
+        // Marks not on disk yet are only in memory: those stand over what the file says.
+        let marks_in_memory = (!self.await_metadata_writes(Some(path)))
+            .then(|| self.shelf.get(path).map(|it| it.metadata.clone()))
+            .flatten();
         self.error = None;
         self.pending_leave = None;
         // A mask belongs to the photo it was drawn on.
@@ -964,6 +1063,7 @@ impl PhotoApp {
                 }
             };
 
+        let metadata = marks_in_memory.unwrap_or(metadata);
         if let Some(item) = self.shelf.get_mut(path) {
             if item.pending {
                 item.take(ShelfFacts::read(path));
@@ -1194,6 +1294,8 @@ impl PhotoApp {
                     result,
                     xmp_error,
                 } => self.metadata_written(path, result, xmp_error),
+                loader::Done::Pasted { path, result } => self.pasted(path, result),
+                loader::Done::Unpasted { path, result } => self.unpasted(path, result),
                 loader::Done::Fenced => {}
                 loader::Done::Thumbnail { path, image, info } => {
                     self.thumbs_pending.remove(&path);

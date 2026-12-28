@@ -379,8 +379,11 @@ pub fn write_sidecar(raw_path: &Path, data: &SidecarData) -> Result<PathBuf> {
 
 /// Read, change and write back the sidecar, keeping whatever `change` does not touch —
 /// snapshots, fields from other versions. Refuses a sidecar it cannot parse, or one from
-/// a newer build, rather than replace it.
+/// a newer build, rather than replace it. One at a time across threads: two that read the
+/// same sidecar and then both wrote it would lose the first one's change.
 pub fn update_sidecar(raw_path: &Path, change: impl FnOnce(&mut SidecarData)) -> Result<PathBuf> {
+    static ONE_AT_A_TIME: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _turn = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
     let mut data = load_sidecar_full(raw_path)?.unwrap_or_default();
     if data.is_from_newer_version() {
         anyhow::bail!(

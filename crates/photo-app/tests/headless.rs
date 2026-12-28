@@ -1191,6 +1191,7 @@ fn paste_to_all_keeps_each_photos_framing_and_can_be_taken_back() {
     });
     app.copy_adjustments();
     app.paste_to_all_in_shelf();
+    h.settle(&mut app, Duration::from_secs(30));
     let pasted = photo_engine::load_sidecar(&b).unwrap().unwrap();
     assert_eq!(pasted.exposure.params.ev, 0.8, "the look travels");
     assert_eq!(pasted.geometry.quarter_turns, 0, "the rotation does not");
@@ -1198,6 +1199,7 @@ fn paste_to_all_keeps_each_photos_framing_and_can_be_taken_back() {
 
     assert!(app.can_undo_paste_to_all());
     app.undo_paste_to_all();
+    h.settle(&mut app, Duration::from_secs(30));
     assert!(
         photo_engine::find_sidecar(&b).is_none(),
         "B had no sidecar before the paste"
@@ -4118,5 +4120,77 @@ fn a_photo_whose_edits_cannot_be_saved_is_not_left_silently() {
     assert_eq!(app.error(), None);
     let saved = photo_engine::load_sidecar(&a).unwrap().unwrap();
     assert_eq!(saved.exposure.params.ev, 1.5);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Taking a paste to all back takes back the paste, and nothing done since: not a rating,
+/// nor an edit made on top of it.
+#[test]
+fn undoing_a_paste_to_all_keeps_what_was_done_since() {
+    let dir = scratch_dir("pasteundo");
+    let ps: Vec<PathBuf> = (1..=4).map(|i| dir.join(format!("p{i}.dng"))).collect();
+    for p in &ps {
+        write_dng(p, 320, 214);
+    }
+    let ev = |p: &Path| {
+        let data = photo_engine::load_sidecar_full(p).unwrap();
+        data.and_then(|d| d.stack).map(|s| s.exposure.params.ev)
+    };
+    let mut own = photo_engine::PhotoStack::default();
+    own.exposure.params.ev = -0.5;
+    photo_engine::save_sidecar(&ps[3], &own).unwrap();
+    let h = Headless::new();
+    let mut app = quiet_app(&h);
+    h.frame(&mut app, Default::default());
+    app.add_to_shelf(&h.gpu(), ps.clone());
+    h.settle(&mut app, Duration::from_secs(30));
+    app.edit(|s| s.exposure.params.ev = 1.0);
+    app.copy_adjustments();
+    // A rating asked for just before, still being written, is kept too.
+    app.set_rating_for_path(&ps[1], 3);
+    app.paste_to_all_in_shelf();
+    h.settle(&mut app, Duration::from_secs(30));
+    assert_eq!(app.notice_for_tests().unwrap().0, "Pasted onto 4 photos");
+    assert_eq!(ev(&ps[1]), Some(1.0));
+    assert_eq!(ev(&ps[3]), Some(1.0));
+
+    app.set_rating_for_path(&ps[3], 5);
+    app.open_path(&h.gpu(), ps[2].clone());
+    h.settle(&mut app, Duration::from_secs(30));
+    app.edit(|s| s.exposure.params.ev = 1.7);
+    app.open_path(&h.gpu(), ps[0].clone());
+    h.settle(&mut app, Duration::from_secs(30));
+
+    app.undo_paste_to_all();
+    h.settle(&mut app, Duration::from_secs(30));
+    assert_eq!(app.error(), None);
+    let said = app.notice_for_tests().unwrap().0;
+    assert!(said.contains("1 edited since"), "{said}");
+    let rating = |p: &Path| {
+        let data = photo_engine::load_sidecar_full(p).unwrap().unwrap();
+        data.metadata.rating
+    };
+    assert_eq!((ev(&ps[1]), rating(&ps[1])), (None, 3), "back to unedited");
+    assert_eq!(ev(&ps[2]), Some(1.7), "edited since: left alone");
+    assert_eq!((ev(&ps[3]), rating(&ps[3])), (Some(-0.5), 5));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A photo whose sidecar cannot be read is not copied as if it had no edits.
+#[test]
+fn a_photo_with_a_damaged_sidecar_is_not_copied_unedited() {
+    let dir = scratch_dir("copydamaged");
+    let (a, b) = (dir.join("a.dng"), dir.join("b.dng"));
+    write_dng(&a, 320, 214);
+    write_dng(&b, 320, 214);
+    std::fs::write(photo_engine::sidecar_path(&b), b"{ damaged").unwrap();
+    let h = Headless::new();
+    let mut app = quiet_app(&h);
+    h.frame(&mut app, Default::default());
+    app.add_to_shelf(&h.gpu(), vec![a.clone(), b.clone()]);
+    h.settle(&mut app, Duration::from_secs(30));
+    app.make_virtual_copy(&h.gpu(), &b);
+    assert_eq!(app.shelf.len(), 2);
+    assert!(app.error().is_some_and(|e| e.contains("b.dng")));
     let _ = std::fs::remove_dir_all(&dir);
 }

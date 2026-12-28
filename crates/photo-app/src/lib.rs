@@ -516,6 +516,36 @@ pub(crate) enum NoticeAction {
     LeaveUnsaved,
 }
 
+/// A paste onto every photo on the shelf: what it did so far, and how many photos the
+/// file thread has still to answer for.
+#[derive(Default)]
+pub(crate) struct BulkPaste {
+    waiting: usize,
+    done: Vec<loader::Pasted>,
+    /// Photos the paste made no difference to.
+    unchanged: usize,
+    failed: Vec<String>,
+}
+
+/// The same, for taking one back.
+#[derive(Default)]
+pub(crate) struct BulkUndo {
+    waiting: usize,
+    restored: usize,
+    edited_since: usize,
+    failed: Vec<String>,
+}
+
+/// The first few of `names`, and how many more there are.
+pub(crate) fn some_of(names: &[String]) -> String {
+    const SHOWN: usize = 5;
+    let mut said = names[..names.len().min(SHOWN)].join(", ");
+    if names.len() > SHOWN {
+        said.push_str(&format!(" and {} more", names.len() - SHOWN));
+    }
+    said
+}
+
 /// What closes the open photo, held back while its edits cannot be saved.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Leave {
@@ -611,7 +641,9 @@ pub struct PhotoApp {
     autosave_seen: PhotoStack,
     autosave_due: Option<Instant>,
     /// Every shelf sidecar as it was before the last paste to all, to take the paste back.
-    bulk_paste_undo: Option<Vec<(PathBuf, Option<Vec<u8>>)>>,
+    bulk_paste: Option<BulkPaste>,
+    /// That paste being taken back off, until every photo has answered.
+    bulk_undo: Option<BulkUndo>,
     /// The stack as last written to (or read from) the sidecar, so "modified" means
     /// modified relative to disk rather than relative to defaults.
     saved_stack: Option<PhotoStack>,
@@ -1000,7 +1032,8 @@ impl PhotoApp {
             sidecar_locked: false,
             autosave_seen: PhotoStack::default(),
             autosave_due: None,
-            bulk_paste_undo: None,
+            bulk_paste: None,
+            bulk_undo: None,
             saved_stack: None,
             decode_ms: 0.0,
             render_ms: 0.0,
