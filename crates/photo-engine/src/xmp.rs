@@ -348,8 +348,11 @@ pub fn merge(existing: &str, marks: &AssetMetadata) -> Result<String, XmpError> 
 /// Only what the change touches is written: the file may hold marks Duckfoot never took
 /// (set in another application since, or a label of its own naming), and those stay. A
 /// photo with none is left without one: Duckfoot's own sidecar is where its marks live.
+/// `rating` is the one Duckfoot has: a rejection is written in the rating's place, so once
+/// it is lifted the file no longer knows how many stars there were.
 pub fn change_sidecar(
     photo: &Path,
+    rating: u8,
     change: impl FnOnce(&mut AssetMetadata),
 ) -> anyhow::Result<Option<PathBuf>> {
     for path in sidecar_paths(photo) {
@@ -364,6 +367,9 @@ pub fn change_sidecar(
             .unwrap_or_default();
         let mut after = before.clone();
         change(&mut after);
+        if before.flag == Flag::Reject && after.flag != Flag::Reject {
+            after.rating = rating;
+        }
         let merged = merge_change(&existing, &before, &after).map_err(failed)?;
         if merged != existing {
             crate::fsio::atomic_write_bytes(&path, merged.as_bytes())?;
@@ -1236,7 +1242,7 @@ mod tests {
         let photo = dir.join("IMG_1.ARW");
         std::fs::write(&photo, b"not really a raw").unwrap();
         assert_eq!(seed_metadata(&photo), None);
-        assert_eq!(change_sidecar(&photo, |m| m.rating = 1).unwrap(), None);
+        assert_eq!(change_sidecar(&photo, 1, |m| m.rating = 1).unwrap(), None);
         assert!(!dir.join("IMG_1.xmp").exists(), "a sidecar was made");
 
         let lr = dir.join("IMG_1.xmp");
@@ -1245,20 +1251,20 @@ mod tests {
         let m = marks(5, Some("red"), &[]);
         let all = m.clone();
         assert_eq!(
-            change_sidecar(&photo, |x| *x = all).unwrap(),
+            change_sidecar(&photo, 0, |x| *x = all).unwrap(),
             Some(lr.clone())
         );
         assert_eq!(seed_metadata(&photo).unwrap(), m);
         // One mark changed leaves the others as they are, even one Duckfoot cannot read.
         std::fs::write(&lr, LIGHTROOM.replace("\"Green\"", "\"Selected client\"")).unwrap();
-        change_sidecar(&photo, |m| m.rating = 2).unwrap();
+        change_sidecar(&photo, 2, |m| m.rating = 2).unwrap();
         let text = std::fs::read_to_string(&lr).unwrap();
         let x = parse(&text).unwrap();
         assert_eq!(x.first("xmp:Rating"), Some("2"), "{text}");
         assert_eq!(x.first("xmp:Label"), Some("Selected client"), "{text}");
         assert!(text.contains("harbour"), "{text}");
         // A change that changes nothing writes nothing.
-        change_sidecar(&photo, |m| m.rating = 2).unwrap();
+        change_sidecar(&photo, 2, |m| m.rating = 2).unwrap();
         assert_eq!(std::fs::read_to_string(&lr).unwrap(), text);
         std::fs::remove_dir_all(&dir).unwrap();
     }
@@ -1280,5 +1286,30 @@ mod tests {
         std::fs::write(&photo, bytes).unwrap();
         assert_eq!(seed_metadata(&photo).unwrap(), m);
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn lifting_a_rejection_puts_the_stars_back() {
+        let dir = std::env::temp_dir().join(format!("duckfoot-unreject-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let photo = dir.join("a.nef");
+        let marks = AssetMetadata {
+            rating: 4,
+            ..Default::default()
+        };
+        let four = render(&ExportXmp {
+            marks: Some(&marks),
+            ..Default::default()
+        });
+        std::fs::write(photo.with_extension("xmp"), &four).unwrap();
+        let read = || {
+            let text = std::fs::read_to_string(photo.with_extension("xmp")).unwrap();
+            parse(&text).unwrap().marks().unwrap()
+        };
+        change_sidecar(&photo, 4, |m| m.flag = Flag::Reject).unwrap();
+        assert_eq!(read().flag, Flag::Reject);
+        change_sidecar(&photo, 4, |m| m.flag = Flag::Unflagged).unwrap();
+        assert_eq!((read().flag, read().rating), (Flag::Unflagged, 4));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
