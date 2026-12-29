@@ -1,8 +1,70 @@
 # Duckfoot audit
 
-Commit `20b8c64` (`v1.0.0` tag), audited 2026-12-27/28. Audit only: no project file was changed except this report.
+Audited at commit `20b8c64` (`v1.0.0` tag), 2026-12-27/28. Every finding was then worked through on 2026-12-28. **Section 0 is the state now**; the rest is the original audit, kept as it was written, line numbers included.
 
-## 1. Verdict: FRAGILE
+## 0. After the fixes: SOLID WITH GAPS
+
+The ways to lose photos, edits or keywords that this audit found are closed, each with a test that repeats it. A damaged file can no longer lock anyone out. It is not BULLETPROOF, because there is still nothing to download until a release is published, and nothing here has been tried on a real phone, a real GPU, Windows or a Mac.
+
+| ID | State | What changed, and how it was checked |
+|---|---|---|
+| C1 | **Fixed in code; the release is still to be published** | "No such tag" is no longer read as a commit, any other error stops the run, and a version must look like `v1.2.3`. The step was acted out with a stand-in for `gh`, not run on GitHub |
+| C2, H7, M8 | Fixed, tested | A name already in use is never offered; writing onto the photo itself is refused by any path, in a batch too; what is exported is fixed when the dialog opens; one export at a time |
+| C3, H14 | Fixed, tested in phone mode on the desktop | A phone's copy is deleted only if its edits are exactly the ones exported |
+| C4, M11 | Fixed, tested | Marks from `.xmp` are read on opening and exported. A mark changed here changes only that mark in the `.xmp` |
+| C5 | Fixed, tested | A photo whose edits cannot be saved stays open and says why, with a button to leave anyway |
+| H1 | Fixed, tested, fuzzed | RAW files, their metadata and previews are sized before anything is allocated. After a crash the shelf is listed but nothing is opened. **Fuzzing the fix found one more such file (229 bytes, 4 GB); that is fixed too, and is now a seed** |
+| H2 | Fixed in the workflow | A failed fuzz run opens an issue. GitHub's private vulnerability reporting is still off: the setting could not be changed from here (HTTP 403) |
+| H3 | Fixed, tested | Copy and paste keys reach the app before egui-winit takes them |
+| H4 | Fixed, tested | The photo given is the one opened |
+| H5, H6 | Fixed, tested | Edits kept elsewhere carry the photo's size and a hash of its first 64 KB; the newest edits win |
+| H8, M3 | Fixed, tested | Paste to all and its undo run off the UI thread, and undo leaves ratings and later edits alone |
+| H9 | Fixed, tested | Photos that could not be exported are named, with the reason |
+| H10, M9, M10 | Fixed, tested | One undo step per drag; the curve's switch covers its colour channels; turning while cropping keeps the crop undo returns to |
+| H11, H12 | Fixed, tested | Stepping goes on from a hidden photo's place; marks touch only photos that are shown |
+| H13 | Fixed, **not tried on a phone** | The missing `configChanges` were added |
+| M1, M2 | Fixed, tested | The question on quitting is drawn in the window, and asks about running exports too |
+| M4, M5 | Fixed, tested | Shortcuts work after Tab; modifiers are read from each key press |
+| M6 | Fixed, tested | An export says what it went without: look, watermark or noise reduction |
+| M7 | Fixed, tested | Edge shift and feather grow with the photo, and cost the same at any size |
+| M12, M13, M14 | Fixed, type-checked for Android, **not run on a phone** | Presets and formats Android won't take as pictures go to Download/Duckfoot; an unused empty file is removed; the start-up message waits for OK |
+| M15 | Fixed | No known vulnerability left (`cargo audit`). Six "unmaintained" notices have no replacement and were already accepted in `deny.toml`; `owned_ttf_parser` stays on a yanked version because the newer ones do not compile with `ab_glyph` |
+| M16 | Fixed, tested | Each preset has a file of its own; an imported one never replaces yours |
+| M17 | Fixed, tested | A second window starts empty and leaves the first one's session alone |
+| L1–L9, L11 | Fixed | L3: Paste was already disabled with no photo open, but looked much like a live button; outlines now differ |
+| L10 | Fixed | Docs corrected. STATUS.md no longer claims hands-on Windows, macOS and phone tests that nothing records. The GitHub description still mentions audio and video: that setting could not be changed from here either |
+
+Also fixed on the way: a folder read cancelled just as it finished could still add its photos.
+
+**Checks after the fixes:** 498 tests pass, none fail, 3 are ignored (helpers run by hand); 231 pass in the engine with HEIC on. That includes 71 GPU tests on a software GPU. Formatting and lints are clean, and the Android code type-checks. The RAW fuzzer ran 864,000 inputs in 20 minutes without a crash, hang or runaway allocation; after the last change to those checks, another 90,000 in four minutes did the same. The release build was then driven on Linux: hostile files opened, killed and relaunched; copy and paste keys; a photo given on the command line; closing with edits that cannot be saved; a second window.
+
+**A second reader went over the fixes** and found six new faults in them, all fixed since: real iPhone, Leica and Ricoh DNGs could have been refused as damaged; a paste to all could be lost on a photo opened before its turn; lifting a rejection dropped the stars from another app's `.xmp`; every DNG was decoded twice; edits an earlier version kept for read-only folders were no longer found; and an old failed export could keep the window open.
+
+**Still open**
+- **Publish a release.** Run the *build* workflow with `v1.0.0` or later, try the files, and delete the old draft called `1`.
+- **Two GitHub settings:** turn on *Private vulnerability reporting* (Settings → Security), which SECURITY.md already tells people to use, and correct the description.
+- **Try it on a real phone:** change the font size with a photo open (H13), export a preset and a JPEG XL (M12), cancel an export and look in the gallery (M13).
+- **Open a real CR3.** The new size checks were tested on made-up CR3 boxes, because no real file was available here. The same goes for iPhone ProRAW and any camera you care about.
+- Native file dialogs on Windows and macOS, screen readers, signed builds, and undo for ratings and flags, as in sections 6 and 8.
+
+### Scorecard now
+
+| Area | Was | Now | Why |
+|---|---|---|---|
+| Logic | 5 | 8 | Every bug found is fixed and has a test |
+| Security | 6 | 8 | File sizes are checked first, fuzz failures open an issue, no known vulnerable dependency |
+| Data | 3 | 8 | The rules on which file to read, write and delete now protect the user's work |
+| Reliability | 5 | 8 | A crash no longer repeats at the next launch |
+| Fallbacks | 4 | 8 | Failures are named on screen instead of counted as success |
+| Performance | 8 | 8 | Paste to all no longer freezes the window; still no real GPU tested |
+| Observability | 4 | 7 | Fuzz failures are visible |
+| UX and flow | 6 | 8 | The advertised keys work |
+| Design | 8 | 8 | Contrast and overflow corrected |
+| Code health | 8 | 8 | More tests; still two large files (`session.rs`, `engine.rs`) |
+| Missing features | 6 | 7 | Safe start added; a published build is still missing |
+| Value and sales | 4 | 5 | The README now shows the app; the download link stays empty until a release |
+
+## 1. Original verdict: FRAGILE
 
 The engine and the general code quality are well above average, and every automated check passes. But nobody can download the app, and there are four ordinary ways to lose photos, edits or keywords (C2–C5), all reproduced by running the code. One malformed file on the shelf also stops the app from starting until the user moves that file or edits a settings file by hand.
 
