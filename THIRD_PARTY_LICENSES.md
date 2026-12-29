@@ -109,7 +109,7 @@ the fill was ported by LightCraft from PhotoCraft, under the same licence):
 | `ash` | `0.38.0+1.3.281` | MIT OR Apache-2.0 | [https://github.com/ash-rs/ash](https://github.com/ash-rs/ash) |
 | `async-broadcast` | `0.7.2` | MIT OR Apache-2.0 | [https://github.com/smol-rs/async-broadcast](https://github.com/smol-rs/async-broadcast) |
 | `async-channel` | `2.5.0` | Apache-2.0 OR MIT | [https://github.com/smol-rs/async-channel](https://github.com/smol-rs/async-channel) |
-| `async-executor` | `1.14.0` | Apache-2.0 OR MIT | [https://github.com/smol-rs/async-executor](https://github.com/smol-rs/async-executor) |
+| `async-executor` | `1.14.1` | Apache-2.0 OR MIT | [https://github.com/smol-rs/async-executor](https://github.com/smol-rs/async-executor) |
 | `async-io` | `2.6.0` | Apache-2.0 OR MIT | [https://github.com/smol-rs/async-io](https://github.com/smol-rs/async-io) |
 | `async-lock` | `3.4.2` | Apache-2.0 OR MIT | [https://github.com/smol-rs/async-lock](https://github.com/smol-rs/async-lock) |
 | `async-process` | `2.5.0` | Apache-2.0 OR MIT | [https://github.com/smol-rs/async-process](https://github.com/smol-rs/async-process) |
@@ -297,7 +297,7 @@ the fill was ported by LightCraft from PhotoCraft, under the same licence):
 | `khronos_api` | `3.1.0` | Apache-2.0 | [https://github.com/brendanzab/gl-rs/](https://github.com/brendanzab/gl-rs/) |
 | `kurbo` | `0.13.1` | Apache-2.0 OR MIT | [https://github.com/linebender/kurbo](https://github.com/linebender/kurbo) |
 | `lazy_static` | `1.5.0` | MIT OR Apache-2.0 | [https://github.com/rust-lang-nursery/lazy-static.rs](https://github.com/rust-lang-nursery/lazy-static.rs) |
-| `libc` | `0.2.189` | MIT OR Apache-2.0 | [https://github.com/rust-lang/libc](https://github.com/rust-lang/libc) |
+| `libc` | `0.2.192` | MIT OR Apache-2.0 | [https://github.com/rust-lang/libc](https://github.com/rust-lang/libc) |
 | `libflate` | `2.3.2` | MIT | [https://github.com/sile/libflate](https://github.com/sile/libflate) |
 | `libflate_lz77` | `2.3.0` | MIT | [https://github.com/sile/libflate](https://github.com/sile/libflate) |
 | `libfuzzer-sys` | `0.4.13` | (MIT OR Apache-2.0) AND NCSA | [https://github.com/rust-fuzz/libfuzzer](https://github.com/rust-fuzz/libfuzzer) |
@@ -396,7 +396,7 @@ the fill was ported by LightCraft from PhotoCraft, under the same licence):
 | `phf_shared` | `0.13.1` | MIT | [https://github.com/rust-phf/rust-phf](https://github.com/rust-phf/rust-phf) |
 | `pin-project` | `1.1.13` | Apache-2.0 OR MIT | [https://github.com/taiki-e/pin-project](https://github.com/taiki-e/pin-project) |
 | `pin-project-internal` | `1.1.13` | Apache-2.0 OR MIT | [https://github.com/taiki-e/pin-project](https://github.com/taiki-e/pin-project) |
-| `pin-project-lite` | `0.2.17` | Apache-2.0 OR MIT | [https://github.com/taiki-e/pin-project-lite](https://github.com/taiki-e/pin-project-lite) |
+| `pin-project-lite` | `0.2.19` | Apache-2.0 OR MIT | [https://github.com/taiki-e/pin-project-lite](https://github.com/taiki-e/pin-project-lite) |
 | `piper` | `0.2.5` | MIT OR Apache-2.0 | [https://github.com/smol-rs/piper](https://github.com/smol-rs/piper) |
 | `pkg-config` | `0.3.34` | MIT OR Apache-2.0 | [https://github.com/rust-lang/pkg-config-rs](https://github.com/rust-lang/pkg-config-rs) |
 | `plain` | `0.2.3` | MIT/Apache-2.0 | [https://github.com/randomites/plain](https://github.com/randomites/plain) |
@@ -455,7 +455,7 @@ the fill was ported by LightCraft from PhotoCraft, under the same licence):
 | `rustc_version` | `0.4.1` | MIT OR Apache-2.0 | [https://github.com/djc/rustc-version-rs](https://github.com/djc/rustc-version-rs) |
 | `rustfft` | `6.4.1` | MIT OR Apache-2.0 | [https://github.com/ejmahler/RustFFT](https://github.com/ejmahler/RustFFT) |
 | `rustix` | `0.38.44` | Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT | [https://github.com/bytecodealliance/rustix](https://github.com/bytecodealliance/rustix) |
-| `rustix` | `1.1.5` | Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT | [https://github.com/bytecodealliance/rustix](https://github.com/bytecodealliance/rustix) |
+| `rustix` | `1.1.7` | Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT | [https://github.com/bytecodealliance/rustix](https://github.com/bytecodealliance/rustix) |
 | `rustversion` | `1.0.23` | MIT OR Apache-2.0 | [https://github.com/dtolnay/rustversion](https://github.com/dtolnay/rustversion) |
 | `same-file` | `1.0.6` | Unlicense/MIT | [https://github.com/BurntSushi/same-file](https://github.com/BurntSushi/same-file) |
 | `scoped-tls` | `1.0.1` | MIT/Apache-2.0 | [https://github.com/alexcrichton/scoped-tls](https://github.com/alexcrichton/scoped-tls) |
@@ -463,10 +463,10 @@ the fill was ported by LightCraft from PhotoCraft, under the same licence):
 | `sctk-adwaita` | `0.10.1` | MIT | [https://github.com/PolyMeilex/sctk-adwaita](https://github.com/PolyMeilex/sctk-adwaita) |
 | `self_cell` | `1.3.0` | Apache-2.0 OR GPL-2.0-only | [https://github.com/Voultapher/self_cell](https://github.com/Voultapher/self_cell) |
 | `semver` | `1.0.28` | MIT OR Apache-2.0 | [https://github.com/dtolnay/semver](https://github.com/dtolnay/semver) |
-| `serde` | `1.0.229` | MIT OR Apache-2.0 | [https://github.com/serde-rs/serde](https://github.com/serde-rs/serde) |
-| `serde_core` | `1.0.229` | MIT OR Apache-2.0 | [https://github.com/serde-rs/serde](https://github.com/serde-rs/serde) |
-| `serde_derive` | `1.0.229` | MIT OR Apache-2.0 | [https://github.com/serde-rs/serde](https://github.com/serde-rs/serde) |
-| `serde_json` | `1.0.151` | MIT OR Apache-2.0 | [https://github.com/serde-rs/json](https://github.com/serde-rs/json) |
+| `serde` | `1.0.230` | MIT OR Apache-2.0 | [https://github.com/serde-rs/serde](https://github.com/serde-rs/serde) |
+| `serde_core` | `1.0.230` | MIT OR Apache-2.0 | [https://github.com/serde-rs/serde](https://github.com/serde-rs/serde) |
+| `serde_derive` | `1.0.230` | MIT OR Apache-2.0 | [https://github.com/serde-rs/serde](https://github.com/serde-rs/serde) |
+| `serde_json` | `1.0.157` | MIT OR Apache-2.0 | [https://github.com/serde-rs/json](https://github.com/serde-rs/json) |
 | `serde_repr` | `0.1.21` | MIT OR Apache-2.0 | [https://github.com/dtolnay/serde-repr](https://github.com/dtolnay/serde-repr) |
 | `serde_spanned` | `0.6.9` | MIT OR Apache-2.0 | [https://github.com/toml-rs/toml](https://github.com/toml-rs/toml) |
 | `serde_spanned` | `1.1.3` | MIT OR Apache-2.0 | [https://github.com/toml-rs/toml](https://github.com/toml-rs/toml) |
@@ -622,10 +622,10 @@ the fill was ported by LightCraft from PhotoCraft, under the same licence):
 | `xkeysym` | `0.2.1` | MIT OR Apache-2.0 OR Zlib | [https://github.com/notgull/xkeysym](https://github.com/notgull/xkeysym) |
 | `xml-rs` | `0.8.29` | MIT | [https://github.com/kornelski/xml-rs](https://github.com/kornelski/xml-rs) |
 | `y4m` | `0.8.0` | MIT | [https://github.com/image-rs/y4m.git](https://github.com/image-rs/y4m.git) |
-| `zbus` | `5.19.0` | MIT | [https://github.com/z-galaxy/zbus/](https://github.com/z-galaxy/zbus/) |
+| `zbus` | `5.19.1` | MIT | [https://github.com/z-galaxy/zbus/](https://github.com/z-galaxy/zbus/) |
 | `zbus-lockstep` | `0.5.2` | MIT | [https://github.com/luukvanderduim/zbus-lockstep](https://github.com/luukvanderduim/zbus-lockstep) |
 | `zbus-lockstep-macros` | `0.5.2` | MIT | [https://github.com/luukvanderduim/zbus-lockstep](https://github.com/luukvanderduim/zbus-lockstep) |
-| `zbus_macros` | `5.19.0` | MIT | [https://github.com/z-galaxy/zbus/](https://github.com/z-galaxy/zbus/) |
+| `zbus_macros` | `5.19.1` | MIT | [https://github.com/z-galaxy/zbus/](https://github.com/z-galaxy/zbus/) |
 | `zbus_names` | `4.3.4` | MIT | [https://github.com/z-galaxy/zbus/](https://github.com/z-galaxy/zbus/) |
 | `zbus_xml` | `5.2.1` | MIT | [https://github.com/z-galaxy/zbus/](https://github.com/z-galaxy/zbus/) |
 | `zcheapstr` | `1.1.0` | MIT | [https://github.com/z-galaxy/zcheapstr/](https://github.com/z-galaxy/zcheapstr/) |

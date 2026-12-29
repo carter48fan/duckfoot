@@ -96,6 +96,11 @@ impl PhotoApp {
                                 {
                                     dismiss_error = true;
                                 }
+                                if let Some(action) = self.error_action() {
+                                    if widgets::chip(ui, true, action.label()).clicked() {
+                                        notice_action = Some(action);
+                                    }
+                                }
                                 ui.add(
                                     egui::Label::new(
                                         theme::num(err).size(11.5).color(theme::DANGER),
@@ -129,7 +134,7 @@ impl PhotoApp {
             self.cancel_export();
         }
         if dismiss_error {
-            self.error = None;
+            self.dismiss_error();
         }
         if let Some(action) = notice_action {
             self.run_notice_action(action);

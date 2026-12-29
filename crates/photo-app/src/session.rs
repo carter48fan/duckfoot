@@ -36,6 +36,40 @@ impl PhotoApp {
         self.write_open_sidecar()
     }
 
+    /// Saves the open photo on the way to doing `leave`, which closes it. False if its
+    /// edits could not be written: the photo then stays open with them, the error saying
+    /// why, and its button does `leave` without them ([`Self::leave_unsaved`]).
+    fn may_leave(&mut self, leave: Leave) -> bool {
+        if self.flush() {
+            return true;
+        }
+        self.pending_leave = Some(leave);
+        false
+    }
+
+    /// Leave the open photo without its unsaved edits, as asked when they could not be
+    /// written. They go into its history, so coming back to it in this session and
+    /// pressing undo still finds them.
+    pub fn leave_unsaved(&mut self) {
+        let Some(leave) = self.pending_leave.take() else {
+            return;
+        };
+        self.cancel_crop();
+        self.history.checkpoint(&self.stack);
+        self.stack = self
+            .saved_stack
+            .clone()
+            .unwrap_or_else(|| self.baseline.clone());
+        self.needs_render = true;
+        self.error = None;
+        match leave {
+            Leave::Open(path) => self.pending_open = Some(path),
+            Leave::OpenAlone(path) => self.pending_alone = Some(path),
+            Leave::ClearShelf => self.clear_shelf(),
+            Leave::Remove(paths) => self.remove_from_shelf(&paths),
+        }
+    }
+
     /// The stack as it stands outside any gesture still in progress: a crop being framed
     /// is not part of it until it is applied.
     pub(crate) fn committed_stack(&self) -> PhotoStack {
@@ -81,7 +115,12 @@ impl PhotoApp {
                     item.has_sidecar = true;
                     item.is_edited = false;
                 }
+                self.keep_if_changed_since_export(&path, &stack);
                 self.saved_stack = Some(stack);
+                if self.pending_leave.take().is_some() {
+                    // What the failure said is no longer so.
+                    self.error = None;
+                }
                 true
             }
             Err(e) => {
@@ -99,7 +138,13 @@ impl PhotoApp {
     /// not be written anywhere (the error says why): the shell then asks before quitting,
     /// and the session is left open (it is marked unclean) unless the user goes anyway.
     pub fn shutdown(&mut self) -> bool {
-        self.await_metadata_writes(None);
+        if !self.await_metadata_writes(None) {
+            self.error = Some(format!(
+                "The edits and marks of {} photos are still being written",
+                self.metadata_writes.len()
+            ));
+            return false;
+        }
         if !self.flush() {
             return false;
         }
@@ -109,6 +154,11 @@ impl PhotoApp {
 
     /// Marks the session closed, saved or not (the user chose to quit anyway).
     pub fn end_session(&mut self) {
+        // Another Duckfoot's marker is not this one's to take away.
+        if self.second_instance {
+            return;
+        }
+        self.session_lock = None;
         if let Some(lock) = session_lock_path(self.settings_dir.as_deref()) {
             let _ = std::fs::remove_file(lock);
         }
@@ -160,23 +210,36 @@ impl PhotoApp {
         }
         // A virtual copy's marks are its own; the file's .xmp follows the original.
         if xmp {
-            if let Err(e) = photo_engine::xmp::update_sidecar(p, &metadata) {
+            if let Err(e) = photo_engine::xmp::change_sidecar(p, metadata.rating, change) {
                 self.error = Some(format!("Could not update the .xmp sidecar: {e:#}"));
             }
         }
         self.bump_shelf_epoch();
     }
 
-    /// Waits (a few seconds at most) for marks still being written to `path`'s sidecar,
-    /// or to any photo's if `None`: before a photo is opened, whose sidecar this thread
-    /// then reads and writes, and before quitting.
-    pub(crate) fn await_metadata_writes(&mut self, path: Option<&Path>) {
-        let waiting = match path {
-            Some(p) => self.metadata_writes.contains_key(p),
-            None => !self.metadata_writes.is_empty(),
+    /// Waits for marks and pastes still being written to `path`'s sidecar, or to any
+    /// photo's if `None`: before a photo is opened, whose sidecar this thread then reads
+    /// and writes, and before quitting, which would drop them. False if they were not done
+    /// in time (a few seconds for one photo, a minute before quitting).
+    pub(crate) fn await_metadata_writes(&mut self, path: Option<&Path>) -> bool {
+        let (waiting, patience) = match path {
+            Some(p) => (self.metadata_writes.contains_key(p), self.write_patience),
+            None => (!self.metadata_writes.is_empty(), Duration::from_secs(60)),
         };
-        if waiting && !self.loader.fence(std::time::Duration::from_secs(5)) {
-            log::warn!("marks were still being written after 5 s");
+        let done = !waiting || self.loader.fence(patience);
+        if !done {
+            log::warn!("sidecars were still being written after {patience:?}");
+        }
+        done
+    }
+
+    /// One of the writes to `path`'s sidecar queued on the file thread has been answered.
+    fn sidecar_write_done(&mut self, path: &Path) {
+        if let Some(n) = self.metadata_writes.get_mut(path) {
+            *n -= 1;
+            if *n == 0 {
+                self.metadata_writes.remove(path);
+            }
         }
     }
 
@@ -187,12 +250,7 @@ impl PhotoApp {
         result: Result<photo_engine::AssetMetadata, String>,
         xmp_error: Option<String>,
     ) {
-        if let Some(n) = self.metadata_writes.get_mut(&path) {
-            *n -= 1;
-            if *n == 0 {
-                self.metadata_writes.remove(&path);
-            }
-        }
+        self.sidecar_write_done(&path);
         let last = !self.metadata_writes.contains_key(&path);
         match result {
             Ok(metadata) => {
@@ -221,14 +279,33 @@ impl PhotoApp {
         self.update_metadata(p, move |m| m.flag = flag);
     }
 
+    /// The photos a mark is for: those selected that the filter shows (and the open one, if
+    /// it is selected, which is on screen whatever the filter), or the open one if none is
+    /// selected. A photo selected, then filtered out of sight, is not marked unseen.
+    pub(crate) fn marked_paths(&self) -> Vec<PathBuf> {
+        if self.selection.is_empty() {
+            return self.loaded_path.iter().cloned().collect();
+        }
+        let mut paths: Vec<PathBuf> = self
+            .displayed_indices()
+            .into_iter()
+            .map(|i| &self.shelf[i].path)
+            .filter(|p| self.selection.is_selected(p))
+            .cloned()
+            .collect();
+        if let Some(open) = &self.loaded_path {
+            if self.selection.is_selected(open) && !paths.contains(open) {
+                paths.push(open.clone());
+            }
+        }
+        paths
+    }
+
     pub fn set_rating_for_selection(&mut self, rating: u8) {
-        let paths: Vec<PathBuf> = if !self.selection.is_empty() {
-            self.selection.selected.iter().cloned().collect()
-        } else if let Some(p) = &self.loaded_path {
-            vec![p.clone()]
-        } else {
+        let paths = self.marked_paths();
+        if paths.is_empty() {
             return;
-        };
+        }
 
         let count = paths.len();
         for p in &paths {
@@ -238,13 +315,10 @@ impl PhotoApp {
     }
 
     pub fn set_flag_for_selection(&mut self, flag: photo_engine::Flag) {
-        let paths: Vec<PathBuf> = if !self.selection.is_empty() {
-            self.selection.selected.iter().cloned().collect()
-        } else if let Some(p) = &self.loaded_path {
-            vec![p.clone()]
-        } else {
+        let paths = self.marked_paths();
+        if paths.is_empty() {
             return;
-        };
+        }
 
         let count = paths.len();
         let flag_str = match flag {
@@ -375,7 +449,7 @@ impl PhotoApp {
         }
         self.clipboard_stack = Some(self.stack.clone());
         // A new look on the clipboard: the last paste to all is settled.
-        self.bulk_paste_undo = None;
+        self.bulk_paste.take_if(|b| b.waiting == 0);
         self.set_status(format!(
             "Copied adjustments (paste carries {})",
             self.paste_set.describe()
@@ -437,99 +511,221 @@ impl PhotoApp {
         self.previous_photo.is_some() && self.can_edit()
     }
 
-    /// Paste onto every photo on the shelf. Each keeps its own framing, the open photo
-    /// takes the paste as an undoable edit, and the sidecars it replaced are kept so the
-    /// whole paste can be taken back with [`Self::undo_paste_to_all`].
+    /// Paste the copied adjustments onto every photo on the shelf. The open one's are
+    /// pasted here; the others' sidecars are written on the file thread, which says when
+    /// they are done (the notice, and its undo).
     pub fn paste_to_all_in_shelf(&mut self) {
         let Some(copied) = self.clipboard_stack.clone() else {
             self.set_status("Clipboard is empty");
             return;
         };
-        let mut before = Vec::new();
-        let mut count = 0;
-        let mut failed = Vec::new();
+        if self.bulk_paste.as_ref().is_some_and(|b| b.waiting > 0) {
+            self.set_status("Still pasting onto the last lot");
+            return;
+        }
+        let mut bulk = BulkPaste::default();
+        let set = self.paste_set.clone();
+        let paste: loader::StackChange =
+            std::sync::Arc::new(move |own: &PhotoStack| set.apply(&copied, own));
+        bulk.paste = Some(paste.clone());
         let paths: Vec<PathBuf> = self.shelf.iter().map(|it| it.path.clone()).collect();
         for path in paths {
             if self.loaded_path.as_ref() == Some(&path) {
-                let pasted = self.pasted_onto(&copied, &self.stack);
+                let pasted = paste(&self.stack);
                 if pasted != self.stack {
                     self.history.checkpoint(&self.stack);
-                    self.stack = pasted;
+                    bulk.done.push(loader::Pasted {
+                        path,
+                        before: Some(std::mem::replace(&mut self.stack, pasted.clone())),
+                        after: pasted,
+                    });
                     self.needs_render = true;
+                } else {
+                    bulk.unchanged += 1;
                 }
-                count += 1;
                 continue;
             }
-            let sidecar = photo_engine::sidecar_path(&path);
-            let previous = std::fs::read(&sidecar).ok();
-            let result = photo_engine::update_sidecar(&path, |data| {
-                let own = data.stack.clone().unwrap_or_else(|| PhotoStack {
-                    geometry: photo_engine::file_orientation(&photo_engine::copies::source_file(
-                        &path,
-                    )),
-                    ..PhotoStack::for_path(&path)
-                });
-                data.stack = Some(self.pasted_onto(&copied, &own));
+            bulk.waiting += 1;
+            *self.metadata_writes.entry(path.clone()).or_default() += 1;
+            self.loader.file_job(loader::FileJob::Paste {
+                path,
+                paste: paste.clone(),
             });
-            match result {
-                Ok(_) => {
-                    before.push((path.clone(), previous));
-                    if let Some(item) = self.shelf.get_mut(&path) {
-                        item.has_sidecar = true;
-                    }
-                    count += 1;
-                }
-                Err(_) => failed.push(file_name(&path)),
-            }
         }
-        self.bulk_paste_undo = Some(before);
-        if failed.is_empty() {
-            self.set_status_undoable(
-                format!("Pasted onto {count} photos"),
-                NoticeAction::PasteToAll,
-            );
-        } else {
+        if bulk.waiting > 0 {
+            self.set_status(format!("Pasting onto {} photos…", bulk.waiting));
+        }
+        self.bulk_paste = Some(bulk);
+        self.bulk_paste_finished();
+    }
+
+    /// One photo of a paste to all, written (or not) on the file thread.
+    pub(crate) fn pasted(
+        &mut self,
+        path: PathBuf,
+        mut result: Result<Box<loader::Pasted>, String>,
+    ) {
+        self.sidecar_write_done(&path);
+        if let (Ok(pasted), true) = (&mut result, self.is_open_early(&path)) {
+            let paste = self.bulk_paste.as_ref().and_then(|b| b.paste.clone());
+            let after = paste.map_or_else(|| pasted.after.clone(), |paste| paste(&self.stack));
+            if after != self.stack {
+                self.history.checkpoint(&self.stack);
+                pasted.before = Some(std::mem::replace(&mut self.stack, after.clone()));
+                self.needs_render = true;
+            }
+            pasted.after = after;
+        }
+        if result.is_ok() {
+            if let Some(item) = self.shelf.get_mut(&path) {
+                item.has_sidecar = true;
+            }
+            self.bump_shelf_epoch();
+        }
+        let Some(bulk) = &mut self.bulk_paste else {
+            return;
+        };
+        bulk.waiting = bulk.waiting.saturating_sub(1);
+        match result {
+            Ok(pasted) => bulk.done.push(*pasted),
+            Err(e) => bulk.failed.push(format!("{} ({e})", file_name(&path))),
+        }
+        self.bulk_paste_finished();
+    }
+
+    /// A disk that has stopped answering, until what this returns is dropped, for tests.
+    #[doc(hidden)]
+    pub fn stall_the_disk_for_tests(&mut self) -> std::sync::mpsc::Receiver<()> {
+        self.write_patience = Duration::from_millis(50);
+        self.loader.hold_files()
+    }
+
+    /// Whether `path` is open, and was read before what was queued for its sidecar.
+    fn is_open_early(&self, path: &Path) -> bool {
+        self.opened_early.as_deref() == Some(path) && self.loaded_path.as_deref() == Some(path)
+    }
+
+    /// Say how the paste to all went, once every photo has answered.
+    fn bulk_paste_finished(&mut self) {
+        let Some(bulk) = self.bulk_paste.as_mut().filter(|b| b.waiting == 0) else {
+            return;
+        };
+        let count = bulk.done.len() + bulk.unchanged;
+        let failed = std::mem::take(&mut bulk.failed);
+        self.set_status_undoable(
+            format!("Pasted onto {count} photos"),
+            NoticeAction::PasteToAll,
+        );
+        if !failed.is_empty() {
             self.error = Some(format!(
-                "Pasted onto {count} photos; could not write {}",
-                failed.join(", ")
+                "Pasted onto {count} photos; could not paste onto {}",
+                some_of(&failed)
             ));
         }
     }
 
-    /// Put back every sidecar the last paste to all replaced.
+    /// Take the last paste to all back off every photo not edited since. Only the edits go
+    /// back: marks and snapshots made after the paste stay.
     pub fn undo_paste_to_all(&mut self) {
-        let Some(before) = self.bulk_paste_undo.take() else {
+        let Some(bulk) = self.bulk_paste.take_if(|b| b.waiting == 0) else {
             return;
         };
-        let count = before.len();
-        for (path, previous) in before {
-            let sidecar = photo_engine::sidecar_path(&path);
-            let restored = match previous {
-                Some(bytes) => photo_engine::fsio::atomic_write_bytes(&sidecar, &bytes),
-                None => std::fs::remove_file(&sidecar).map_err(anyhow::Error::from),
-            };
-            if restored.is_err() {
-                self.error = Some(format!("Could not restore {}", file_name(&sidecar)));
+        let mut undo = BulkUndo::default();
+        for pasted in bulk.done {
+            if self.loaded_path.as_ref() == Some(&pasted.path) {
+                if self.stack == pasted.after {
+                    self.history.checkpoint(&self.stack);
+                    self.stack = pasted.before.unwrap_or_else(|| self.baseline.clone());
+                    self.needs_render = true;
+                    undo.restored += 1;
+                } else {
+                    undo.edited_since += 1;
+                }
+                continue;
             }
+            undo.waiting += 1;
+            undo.pasted.insert(
+                pasted.path.clone(),
+                (pasted.before.clone(), pasted.after.clone()),
+            );
+            *self.metadata_writes.entry(pasted.path.clone()).or_default() += 1;
+            self.loader
+                .file_job(loader::FileJob::Unpaste(Box::new(pasted)));
+        }
+        self.bulk_undo = Some(undo);
+        self.bulk_undo_finished();
+    }
+
+    /// One photo of taking a paste to all back, done on the file thread.
+    pub(crate) fn unpasted(&mut self, path: PathBuf, result: Result<loader::Unpasted, String>) {
+        self.sidecar_write_done(&path);
+        if let Ok(loader::Unpasted::Restored { has_sidecar }) = &result {
             if let Some(item) = self.shelf.get_mut(&path) {
-                item.has_sidecar = find_sidecar(&path).is_some();
+                item.has_sidecar = *has_sidecar;
+            }
+            self.bump_shelf_epoch();
+            let put_back = self
+                .bulk_undo
+                .as_mut()
+                .and_then(|u| u.pasted.remove(&path))
+                .filter(|(_, after)| self.is_open_early(&path) && self.stack == *after);
+            if let Some((before, _)) = put_back {
+                self.history.checkpoint(&self.stack);
+                self.stack = before.unwrap_or_else(|| self.baseline.clone());
+                self.needs_render = true;
             }
         }
-        self.set_status(format!("Took the paste back off {count} photos"));
+        let Some(undo) = &mut self.bulk_undo else {
+            return;
+        };
+        undo.waiting = undo.waiting.saturating_sub(1);
+        match result {
+            Ok(loader::Unpasted::Restored { .. }) => undo.restored += 1,
+            Ok(loader::Unpasted::EditedSince) => undo.edited_since += 1,
+            Err(e) => undo.failed.push(format!("{} ({e})", file_name(&path))),
+        }
+        self.bulk_undo_finished();
+    }
+
+    fn bulk_undo_finished(&mut self) {
+        let Some(undo) = self.bulk_undo.take_if(|u| u.waiting == 0) else {
+            return;
+        };
+        let mut said = format!("Took the paste back off {} photos", undo.restored);
+        if undo.edited_since > 0 {
+            said.push_str(&format!(
+                "; {} edited since were left as they are",
+                undo.edited_since
+            ));
+        }
+        self.set_status(said);
+        if !undo.failed.is_empty() {
+            self.error = Some(format!(
+                "Could not take the paste back off {}",
+                some_of(&undo.failed)
+            ));
+        }
     }
 
     pub fn can_undo_paste_to_all(&self) -> bool {
-        self.bulk_paste_undo.is_some()
+        self.bulk_paste.as_ref().is_some_and(|b| b.waiting == 0)
     }
 
     pub fn add_to_shelf(&mut self, gpu: &Gpu, paths: Vec<PathBuf>) {
         let open_first = self.loaded_path.is_none();
-        let mut to_open = None;
+        let first = self.shelve(paths);
+        if let Some(first) = first.filter(|_| open_first) {
+            self.edit_when_opened = true;
+            self.open_path(gpu, first);
+        }
+    }
+
+    /// Put `paths` on the shelf without opening any; the first that was not there yet.
+    pub(crate) fn shelve(&mut self, paths: Vec<PathBuf>) -> Option<PathBuf> {
+        let mut first = None;
         for path in paths {
             if !self.shelf.contains(&path) {
-                if open_first && to_open.is_none() {
-                    to_open = Some(path.clone());
-                }
+                first.get_or_insert_with(|| path.clone());
                 // Its thumbnail is asked for when its tile is first in view (WP5.2), its
                 // sidecar and size read off this thread (WP5.3).
                 self.shelf_pending.insert(path.clone());
@@ -538,22 +734,29 @@ impl PhotoApp {
             }
         }
         self.bump_shelf_epoch();
-        if let Some(first) = to_open {
-            self.edit_when_opened = true;
-            self.open_path(gpu, first);
-        }
+        first
     }
 
     /// A virtual copy of `of` (W-05): its edits and marks as they stand, with a history of
     /// its own, shelved after it and its other copies, and opened.
     pub fn make_virtual_copy(&mut self, gpu: &Gpu, of: &std::path::Path) {
-        if self.loaded_path.as_deref() == Some(of) {
-            self.flush();
+        // A copy of edits that are not on disk would be a copy of something else.
+        if self.loaded_path.as_deref() == Some(of) && !self.flush() {
+            return;
         }
         let copy = photo_engine::copies::next_copy(of, |p| self.shelf.contains(p));
         let (stack, metadata) = match photo_engine::load_sidecar_full(of) {
             Ok(Some(data)) => (data.stack, data.metadata),
-            _ => (None, photo_engine::AssetMetadata::default()),
+            Ok(None) => (
+                None,
+                photo_engine::xmp::seed_metadata(&photo_engine::copies::source_file(of))
+                    .unwrap_or_default(),
+            ),
+            // Its edits cannot be read, so they cannot be copied either.
+            Err(e) => {
+                self.error = Some(format!("Could not make a copy of {}: {e:#}", file_name(of)));
+                return;
+            }
         };
         // An unedited photo's copy starts from the camera's orientation, as it would.
         let stack = stack.unwrap_or_else(|| PhotoStack {
@@ -649,7 +852,7 @@ impl PhotoApp {
     pub(crate) fn request_thumbnail(&mut self, path: &std::path::Path) {
         // Asked every frame for every tile in view: the set answers first, so the disk (a
         // dead network share, say) is touched once per photo, not once per frame.
-        if self.thumbs_requested.contains(path) {
+        if self.held_back.is_some() || self.thumbs_requested.contains(path) {
             return;
         }
         if !photo_engine::copies::source_file(path).exists() {
@@ -733,16 +936,24 @@ impl PhotoApp {
         if order.is_empty() {
             return None;
         }
-        let current = self
+        let open = self
             .loading
             .as_ref()
             .map(|(p, _)| p)
-            .or(self.loaded_path.as_ref())
-            .and_then(|p| order.iter().position(|&i| &self.shelf[i].path == p));
+            .or(self.loaded_path.as_ref());
+        let current = open.and_then(|p| order.iter().position(|&i| &self.shelf[i].path == p));
         let n = order.len() as isize;
         let next = match current {
             Some(i) => (i as isize + dir).rem_euclid(n) as usize,
-            None => 0,
+            // The filter hides it, as it does one just rejected: on from where it was.
+            None => {
+                let was = open.and_then(|p| self.shelf.iter().position(|it| &it.path == p));
+                let after = was.map_or(0, |was| {
+                    order.partition_point(|&i| self.shelf_order(i, was).is_lt())
+                });
+                let step = if dir > 0 { dir - 1 } else { dir };
+                (after as isize + step).rem_euclid(n) as usize
+            }
         };
         // Past any photo whose file is missing, unless every one is.
         let n = order.len();
@@ -785,7 +996,9 @@ impl PhotoApp {
     pub fn open_alone(&mut self, gpu: &Gpu, path: PathBuf) {
         if self.loaded_path.as_ref() != Some(&path) {
             self.cancel_crop();
-            self.flush();
+            if !self.may_leave(Leave::OpenAlone(path.clone())) {
+                return;
+            }
         }
         self.take_off_shelf(|p| *p != path);
         self.removed_from_shelf.clear();
@@ -815,6 +1028,8 @@ impl PhotoApp {
             ));
             return;
         }
+        // Nothing is held back any more: this one is asked for.
+        self.held_back = None;
         // Its metadata comes with its thumbnail, and the Info card wants it whether or
         // not its tile is in view.
         self.request_thumbnail(&path);
@@ -830,7 +1045,9 @@ impl PhotoApp {
             // An unapplied crop is never saved, and a slider or crop drag in progress
             // belongs to the photo it started on.
             self.cancel_crop();
-            self.flush();
+            if !self.may_leave(Leave::Open(path.clone())) {
+                return;
+            }
             self.begin_editing(&path);
         }
         self.open_generation += 1;
@@ -863,8 +1080,16 @@ impl PhotoApp {
 
     /// Point every control at `path`: its sidecar's stack, or defaults.
     pub(crate) fn begin_editing(&mut self, path: &Path) {
-        self.await_metadata_writes(Some(path));
+        // Marks not on disk yet are only in memory: those stand over what the file says.
+        let written = self.await_metadata_writes(Some(path));
+        self.opened_early = (!written).then(|| path.to_path_buf());
+        let marks_in_memory = (!written)
+            .then(|| self.shelf.get(path).map(|it| it.metadata.clone()))
+            .flatten();
         self.error = None;
+        self.pending_leave = None;
+        // What a group's switch turned off, it turned off in the photo before.
+        self.bypassed.clear();
         // A mask belongs to the photo it was drawn on.
         self.selected_mask = None;
         self.mask_drag = None;
@@ -893,9 +1118,12 @@ impl PhotoApp {
                         .collect();
                     (data.stack, data.metadata, snapshots, data.history)
                 }
+                // No sidecar yet: the marks another application left, as the shelf shows
+                // them, so the first save keeps them.
                 Ok(None) => (
                     None,
-                    photo_engine::AssetMetadata::default(),
+                    photo_engine::xmp::seed_metadata(&photo_engine::copies::source_file(path))
+                        .unwrap_or_default(),
                     Vec::new(),
                     Vec::new(),
                 ),
@@ -916,6 +1144,7 @@ impl PhotoApp {
                 }
             };
 
+        let metadata = marks_in_memory.unwrap_or(metadata);
         if let Some(item) = self.shelf.get_mut(path) {
             if item.pending {
                 item.take(ShelfFacts::read(path));
@@ -1120,7 +1349,10 @@ impl PhotoApp {
                     purpose,
                     found,
                     cancelled,
+                    epoch,
                 } => {
+                    let cancelled =
+                        cancelled || epoch.is_some_and(|e| e != self.loader.scan_epoch());
                     if purpose != loader::ScanFor::Watch {
                         self.reads = self.reads.saturating_sub(1);
                         if self.reads == 0 {
@@ -1143,6 +1375,8 @@ impl PhotoApp {
                     result,
                     xmp_error,
                 } => self.metadata_written(path, result, xmp_error),
+                loader::Done::Pasted { path, result } => self.pasted(path, result),
+                loader::Done::Unpasted { path, result } => self.unpasted(path, result),
                 loader::Done::Fenced => {}
                 loader::Done::Thumbnail { path, image, info } => {
                     self.thumbs_pending.remove(&path);
@@ -1325,7 +1559,7 @@ impl PhotoApp {
         };
         if self.loaded_path.as_ref() != Some(&path) {
             // Another photo is open now: put it back in the file it came from.
-            let _ = photo_engine::update_sidecar(&path, |data| {
+            let written = photo_engine::update_sidecar(&path, |data| {
                 let at = i.min(data.snapshots.len());
                 data.snapshots.insert(
                     at,
@@ -1335,6 +1569,14 @@ impl PhotoApp {
                     },
                 );
             });
+            if let Err(e) = written {
+                self.error = Some(format!(
+                    "Could not put the snapshot back in {}: {e:#}",
+                    file_name(&path)
+                ));
+                // Still there to try again.
+                self.deleted_snapshot = Some((path, i, snapshot));
+            }
             return;
         }
         let at = i.min(self.snapshots.len());
@@ -1354,6 +1596,16 @@ impl PhotoApp {
     /// superseding the one before and only the last surviving.
     pub fn drop_file(&mut self, path: PathBuf) {
         self.pending_drops.push(path);
+    }
+
+    /// Photos and folders given on the command line, or by a file manager: opened as if
+    /// dropped on the window. Their paths may be relative to wherever that was run.
+    pub fn open_from_outside(&mut self, paths: Vec<PathBuf>) {
+        self.pending_drops.extend(
+            paths
+                .into_iter()
+                .map(|p| std::path::absolute(&p).unwrap_or(p)),
+        );
     }
 
     pub(crate) fn take_drops(&mut self, gpu: &Gpu) {
@@ -1381,7 +1633,7 @@ impl PhotoApp {
         }
         let Some(first) = photos.first().cloned() else {
             if folders == 0 {
-                self.set_status("Nothing dropped that Duckfoot can open");
+                self.set_status("Nothing there that Duckfoot can open");
             }
             return;
         };
@@ -1399,8 +1651,8 @@ impl PhotoApp {
         if self.shelf.is_empty() {
             return;
         }
-        if self.loaded_path.is_some() {
-            self.flush();
+        if !self.may_leave(Leave::ClearShelf) {
+            return;
         }
         let count = self.shelf.len();
         let removed = self.take_off_shelf(|_| true);
@@ -1422,7 +1674,9 @@ impl PhotoApp {
         // The open photo's place goes to the next one shown that stays, or else the one
         // before it.
         let successor = if open_removed {
-            self.flush();
+            if !self.may_leave(Leave::Remove(paths.to_vec())) {
+                return;
+            }
             let order = self.displayed_indices();
             let open = order
                 .iter()
@@ -1509,16 +1763,47 @@ impl PhotoApp {
             .is_some_and(|dir| crate::dam::storage::is_in(&dir, path))
     }
 
-    /// One photo at a time: `photo` has been exported, so its library copy has done its job.
-    /// It is marked to go once it is no longer open (see [`Self::sweep_exported_copies`]):
-    /// a phone's photo editor is not where its photos are kept.
-    pub(crate) fn exported_copy(&mut self, photo: &Path) {
+    /// One photo at a time: `photo` has been exported with `stack`, so its library copy has
+    /// done its job. It is marked to go once it is no longer open (see
+    /// [`Self::sweep_exported_copies`]): a phone's photo editor is not where its photos are
+    /// kept. Not if it has been edited since the export began: what the export does not
+    /// show would be lost with the copy.
+    pub(crate) fn exported_copy(&mut self, photo: &Path, stack: &PhotoStack) {
         if !self.single_photo() || !self.is_library_copy(photo) {
             return;
         }
+        let as_exported = if self.loaded_path.as_deref() == Some(photo) {
+            self.committed_stack() == *stack
+        } else {
+            match photo_engine::load_sidecar(photo) {
+                Ok(saved) => saved.is_none_or(|s| s == *stack),
+                Err(_) => false,
+            }
+        };
+        if !as_exported {
+            return;
+        }
         let source = photo_engine::copies::source_file(photo).into_owned();
+        self.exported_stack = Some((source.clone(), stack.clone()));
         if !self.settings.exported_copies.contains(&source) {
             self.settings.exported_copies.push(source);
+            self.save_settings();
+        }
+    }
+
+    /// The open photo has been changed on disk: if it was exported, and this is not what
+    /// was exported, its copy is no longer spare.
+    fn keep_if_changed_since_export(&mut self, photo: &Path, stack: &PhotoStack) {
+        if self.settings.exported_copies.is_empty() {
+            return;
+        }
+        let source = photo_engine::copies::source_file(photo);
+        let as_exported = self
+            .exported_stack
+            .as_ref()
+            .is_some_and(|(p, s)| *p == *source && s == stack);
+        if !as_exported && self.settings.exported_copies.iter().any(|p| *p == *source) {
+            self.settings.exported_copies.retain(|p| *p != *source);
             self.save_settings();
         }
     }

@@ -303,6 +303,8 @@ struct FakeState {
     requests: Vec<Request>,
     answers: Vec<Response>,
     leaves: usize,
+    /// A dialog is open, as far as the app is told.
+    busy: bool,
 }
 
 impl FakePlatform {
@@ -329,6 +331,10 @@ impl Platform for FakePlatform {
 
     fn leave(&mut self) {
         self.0.lock().unwrap().leaves += 1;
+    }
+
+    fn busy(&self) -> bool {
+        self.0.lock().unwrap().busy
     }
 }
 
@@ -1191,6 +1197,7 @@ fn paste_to_all_keeps_each_photos_framing_and_can_be_taken_back() {
     });
     app.copy_adjustments();
     app.paste_to_all_in_shelf();
+    h.settle(&mut app, Duration::from_secs(30));
     let pasted = photo_engine::load_sidecar(&b).unwrap().unwrap();
     assert_eq!(pasted.exposure.params.ev, 0.8, "the look travels");
     assert_eq!(pasted.geometry.quarter_turns, 0, "the rotation does not");
@@ -1198,6 +1205,7 @@ fn paste_to_all_keeps_each_photos_framing_and_can_be_taken_back() {
 
     assert!(app.can_undo_paste_to_all());
     app.undo_paste_to_all();
+    h.settle(&mut app, Duration::from_secs(30));
     assert!(
         photo_engine::find_sidecar(&b).is_none(),
         "B had no sidecar before the paste"
@@ -3224,8 +3232,9 @@ fn gone(h: &Headless, app: &mut PhotoApp, path: &Path) -> bool {
 }
 
 /// A phone's photo editor keeps no gallery: once a photo is exported, its library copy
-/// (and sidecar) goes as soon as another replaces it, or on the next launch. One never
-/// exported stays, so its edits come back if it is picked again.
+/// (and sidecar) goes as soon as another replaces it, in this session or the next. One
+/// never exported, or edited since its export, stays, so its edits come back if it is
+/// picked again.
 #[test]
 fn a_phone_deletes_an_exported_copy_once_it_is_left() {
     let dir = scratch_dir("exported-copies");
@@ -3280,9 +3289,41 @@ fn a_phone_deletes_an_exported_copy_once_it_is_left() {
     }
     let mut app = PhotoApp::with_platform(&h.gpu(), Box::new(platform));
     h.settle(&mut app, Duration::from_secs(30));
-    assert!(gone(&h, &mut app, &c), "C goes on the next launch");
+    for _ in 0..20 {
+        h.frame(&mut app, Default::default());
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(c.exists(), "launching alone deletes nothing");
+    say(Response::OpenImage(b.clone()));
+    h.settle(&mut app, Duration::from_secs(30));
+    assert!(gone(&h, &mut app, &c), "C goes once B is opened");
     assert!(b.exists());
     assert_eq!(app.error(), None);
+
+    // B exported, then edited on: the export does not show those edits, so B stays. So it
+    // does when they were made while the export was being written, or a launch later.
+    say(Response::ExportImage(out.join("b.jpg")));
+    settle_export(&h, &mut app);
+    app.edit(|s| s.exposure.params.ev = 0.9);
+    write_dng(&a, 320, 214);
+    say(Response::OpenImage(a.clone()));
+    h.settle(&mut app, Duration::from_secs(30));
+    say(Response::ExportImage(out.join("a2.jpg")));
+    h.frame(&mut app, Default::default());
+    app.edit(|s| s.exposure.params.ev = 0.8);
+    settle_export(&h, &mut app);
+    say(Response::OpenImage(b.clone()));
+    h.settle(&mut app, Duration::from_secs(30));
+    for _ in 0..20 {
+        h.frame(&mut app, Default::default());
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(a.exists() && b.exists(), "edited since their exports");
+    let ev = |p: &Path| {
+        let saved = photo_engine::load_sidecar(p).unwrap().unwrap();
+        saved.exposure.params.ev
+    };
+    assert_eq!((ev(&a), ev(&b)), (0.8, 0.9));
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -3590,6 +3631,7 @@ fn a_batch_writes_every_photo_and_a_cancel_stops_it_early() {
             total,
             success,
             errors,
+            ..
         } => {
             assert_eq!((total, success), (6, 6), "{errors:?}");
         }
@@ -3611,6 +3653,7 @@ fn a_batch_writes_every_photo_and_a_cancel_stops_it_early() {
             total,
             success,
             errors,
+            ..
         } => {
             assert_eq!(total, 60);
             assert!(success < 60, "a cancel stopped nothing");
@@ -3987,5 +4030,630 @@ fn a_survey_marks_only_the_photo_framed() {
         "out of the survey, the selection is marked"
     );
     h.settle(&mut app, Duration::from_secs(30));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Marks another application left in an `.xmp` survive opening the photo, editing it and
+/// changing one of them, in the shelf, in the `.xmp` and in Duckfoot's own sidecar.
+#[test]
+fn marks_from_another_app_survive_being_opened_and_edited() {
+    let dir = scratch_dir("lrmarks");
+    let (a, b) = (dir.join("a.dng"), dir.join("b.dng"));
+    write_dng(&a, 320, 214);
+    write_dng(&b, 320, 214);
+    let marks = photo_engine::AssetMetadata {
+        rating: 4,
+        color_label: Some("green".into()),
+        keywords: vec!["harbour".into()],
+        ..Default::default()
+    };
+    let packet = photo_engine::xmp::packet(&photo_engine::xmp::ExportXmp {
+        marks: Some(&marks),
+        ..Default::default()
+    })
+    .unwrap();
+    std::fs::write(dir.join("a.xmp"), &packet).unwrap();
+
+    let h = Headless::new();
+    let mut app = quiet_app(&h);
+    app.settings_for_tests().xmp_sidecars = true;
+    h.frame(&mut app, Default::default());
+    app.add_to_shelf(&h.gpu(), vec![b.clone(), a.clone()]);
+    h.settle(&mut app, Duration::from_secs(30));
+    app.open_path(&h.gpu(), a.clone());
+    h.settle(&mut app, Duration::from_secs(30));
+    assert_eq!(app.shelf.get(&a).unwrap().metadata, marks, "opening it");
+    app.edit(|s| s.exposure.params.ev = 0.5);
+    assert!(app.flush());
+    let saved = photo_engine::load_sidecar_full(&a).unwrap().unwrap();
+    assert_eq!(saved.metadata, marks, "saving an edit");
+
+    // Another application changes a keyword; then the rating is changed here.
+    std::fs::write(dir.join("a.xmp"), packet.replace("harbour", "lighthouse")).unwrap();
+    app.set_rating_for_path(&a, 2);
+    let xmp = std::fs::read_to_string(dir.join("a.xmp")).unwrap();
+    let now = photo_engine::xmp::parse(&xmp).unwrap().marks().unwrap();
+    assert_eq!(now.rating, 2);
+    assert_eq!(now.keywords, ["lighthouse"], "the .xmp's own keyword stays");
+    assert_eq!(now.color_label.as_deref(), Some("green"));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Edits that cannot be written keep their photo open, whatever would have closed it, until
+/// the user says to go on without them; and even then undo finds them again.
+#[test]
+fn a_photo_whose_edits_cannot_be_saved_is_not_left_silently() {
+    let dir = scratch_dir("nosave");
+    let (a, b) = (dir.join("a.dng"), dir.join("b.dng"));
+    write_dng(&a, 320, 214);
+    write_dng(&b, 320, 214);
+    // A folder where the sidecar goes: the write fails, for root too.
+    let block = photo_engine::sidecar_path(&a);
+    std::fs::create_dir_all(block.join("x")).unwrap();
+    let h = Headless::new();
+    let mut app = quiet_app(&h);
+    h.frame(&mut app, Default::default());
+    app.add_to_shelf(&h.gpu(), vec![a.clone(), b.clone()]);
+    h.settle(&mut app, Duration::from_secs(30));
+    app.edit(|s| s.exposure.params.ev = 1.5);
+
+    app.open_path(&h.gpu(), b.clone());
+    h.settle(&mut app, Duration::from_secs(30));
+    assert_eq!(app.loaded_path(), Some(a.as_path()), "stayed put");
+    assert!(app.error().unwrap().contains("Could not save"));
+    assert_eq!(app.stack().exposure.params.ev, 1.5);
+    app.clear_shelf();
+    app.remove_from_shelf(std::slice::from_ref(&a));
+    app.make_virtual_copy(&h.gpu(), &a);
+    assert_eq!(app.shelf.len(), 2, "nothing was taken off or copied");
+    assert!(!app.shutdown(), "nor may the window close");
+
+    // On without them.
+    app.open_path(&h.gpu(), b.clone());
+    app.press_notice_for_tests();
+    h.settle(&mut app, Duration::from_secs(30));
+    assert_eq!(app.loaded_path(), Some(b.as_path()));
+    assert_eq!(app.error(), None);
+    // Back again: undo reaches them, and once the folder is clear they save.
+    app.open_path(&h.gpu(), a.clone());
+    h.settle(&mut app, Duration::from_secs(30));
+    assert_eq!(app.stack().exposure.params.ev, 0.0);
+    app.undo();
+    assert_eq!(app.stack().exposure.params.ev, 1.5);
+    app.open_path(&h.gpu(), b.clone());
+    assert_eq!(app.loaded_path(), Some(a.as_path()));
+    std::fs::remove_dir_all(&block).unwrap();
+    app.open_path(&h.gpu(), b.clone());
+    assert_eq!(app.loaded_path(), Some(b.as_path()));
+    assert_eq!(app.error(), None);
+    let saved = photo_engine::load_sidecar(&a).unwrap().unwrap();
+    assert_eq!(saved.exposure.params.ev, 1.5);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Taking a paste to all back takes back the paste, and nothing done since: not a rating,
+/// nor an edit made on top of it.
+#[test]
+fn undoing_a_paste_to_all_keeps_what_was_done_since() {
+    let dir = scratch_dir("pasteundo");
+    let ps: Vec<PathBuf> = (1..=4).map(|i| dir.join(format!("p{i}.dng"))).collect();
+    for p in &ps {
+        write_dng(p, 320, 214);
+    }
+    let ev = |p: &Path| {
+        let data = photo_engine::load_sidecar_full(p).unwrap();
+        data.and_then(|d| d.stack).map(|s| s.exposure.params.ev)
+    };
+    let mut own = photo_engine::PhotoStack::default();
+    own.exposure.params.ev = -0.5;
+    photo_engine::save_sidecar(&ps[3], &own).unwrap();
+    let h = Headless::new();
+    let mut app = quiet_app(&h);
+    h.frame(&mut app, Default::default());
+    app.add_to_shelf(&h.gpu(), ps.clone());
+    h.settle(&mut app, Duration::from_secs(30));
+    app.edit(|s| s.exposure.params.ev = 1.0);
+    app.copy_adjustments();
+    // A rating asked for just before, still being written, is kept too.
+    app.set_rating_for_path(&ps[1], 3);
+    app.paste_to_all_in_shelf();
+    h.settle(&mut app, Duration::from_secs(30));
+    assert_eq!(app.notice_for_tests().unwrap().0, "Pasted onto 4 photos");
+    assert_eq!(ev(&ps[1]), Some(1.0));
+    assert_eq!(ev(&ps[3]), Some(1.0));
+
+    app.set_rating_for_path(&ps[3], 5);
+    app.open_path(&h.gpu(), ps[2].clone());
+    h.settle(&mut app, Duration::from_secs(30));
+    app.edit(|s| s.exposure.params.ev = 1.7);
+    app.open_path(&h.gpu(), ps[0].clone());
+    h.settle(&mut app, Duration::from_secs(30));
+
+    app.undo_paste_to_all();
+    h.settle(&mut app, Duration::from_secs(30));
+    assert_eq!(app.error(), None);
+    let said = app.notice_for_tests().unwrap().0;
+    assert!(said.contains("1 edited since"), "{said}");
+    let rating = |p: &Path| {
+        let data = photo_engine::load_sidecar_full(p).unwrap().unwrap();
+        data.metadata.rating
+    };
+    assert_eq!((ev(&ps[1]), rating(&ps[1])), (None, 3), "back to unedited");
+    assert_eq!(ev(&ps[2]), Some(1.7), "edited since: left alone");
+    assert_eq!((ev(&ps[3]), rating(&ps[3])), (Some(-0.5), 5));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Opened while a paste to it is still waiting on a slow disk, a photo gets the paste once
+/// it is written, rather than saving its older edits over it; and gives it back.
+#[test]
+fn a_photo_opened_before_its_paste_was_written_gets_it() {
+    let dir = scratch_dir("pasteearly");
+    let ps: Vec<PathBuf> = (1..=2).map(|i| dir.join(format!("p{i}.dng"))).collect();
+    for p in &ps {
+        write_dng(p, 320, 214);
+    }
+    let h = Headless::new();
+    let mut app = quiet_app(&h);
+    h.frame(&mut app, Default::default());
+    app.add_to_shelf(&h.gpu(), ps.clone());
+    h.settle(&mut app, Duration::from_secs(30));
+    app.edit(|s| s.exposure.params.ev = 1.0);
+    app.copy_adjustments();
+    let open_stalled = |app: &mut PhotoApp, p: &Path| {
+        app.open_path(&h.gpu(), p.to_path_buf());
+        let start = std::time::Instant::now();
+        while app.loaded_path() != Some(p) {
+            assert!(start.elapsed() < Duration::from_secs(30), "never opened");
+            h.frame(app, Default::default());
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    };
+
+    let disk = app.stall_the_disk_for_tests();
+    app.paste_to_all_in_shelf();
+    open_stalled(&mut app, &ps[1]);
+    assert_eq!(app.stack().exposure.params.ev, 0.0, "not written yet");
+    drop(disk);
+    h.settle(&mut app, Duration::from_secs(30));
+    assert_eq!(app.stack().exposure.params.ev, 1.0, "the paste arrives");
+
+    app.open_path(&h.gpu(), ps[0].clone());
+    h.settle(&mut app, Duration::from_secs(30));
+    let disk = app.stall_the_disk_for_tests();
+    app.undo_paste_to_all();
+    open_stalled(&mut app, &ps[1]);
+    assert_eq!(app.stack().exposure.params.ev, 1.0);
+    drop(disk);
+    h.settle(&mut app, Duration::from_secs(30));
+    assert_eq!(app.stack().exposure.params.ev, 0.0, "and goes again");
+    assert_eq!(app.error(), None);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A window told to close while marks are being written closes once they are, whatever an
+/// earlier export did.
+#[test]
+fn an_export_that_failed_earlier_does_not_hold_the_window_open() {
+    let dir = scratch_dir("quitafterfail");
+    let (a, b) = (dir.join("a.dng"), dir.join("b.dng"));
+    write_dng(&a, 320, 214);
+    write_dng(&b, 320, 214);
+    let h = Headless::new();
+    let mut app = quiet_app(&h);
+    h.frame(&mut app, Default::default());
+    app.add_to_shelf(&h.gpu(), vec![a.clone(), b.clone()]);
+    h.settle(&mut app, Duration::from_secs(30));
+    app.fail_an_export_for_tests();
+    let disk = app.stall_the_disk_for_tests();
+    app.set_rating_for_path(&b, 3);
+    assert!(!app.request_close(), "a rating is being written");
+    drop(disk);
+    let start = std::time::Instant::now();
+    while app.is_asking_to_quit() && start.elapsed() < Duration::from_secs(30) {
+        h.frame(&mut app, Default::default());
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(app.quitting());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A photo whose sidecar cannot be read is not copied as if it had no edits.
+#[test]
+fn a_photo_with_a_damaged_sidecar_is_not_copied_unedited() {
+    let dir = scratch_dir("copydamaged");
+    let (a, b) = (dir.join("a.dng"), dir.join("b.dng"));
+    write_dng(&a, 320, 214);
+    write_dng(&b, 320, 214);
+    std::fs::write(photo_engine::sidecar_path(&b), b"{ damaged").unwrap();
+    let h = Headless::new();
+    let mut app = quiet_app(&h);
+    h.frame(&mut app, Default::default());
+    app.add_to_shelf(&h.gpu(), vec![a.clone(), b.clone()]);
+    h.settle(&mut app, Duration::from_secs(30));
+    app.make_virtual_copy(&h.gpu(), &b);
+    assert_eq!(app.shelf.len(), 2);
+    assert!(app.error().is_some_and(|e| e.contains("b.dng")));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A JPEG exported as a JPEG: the name offered is not the photo's own, nor any file's, and
+/// choosing the photo itself anyway is refused.
+#[test]
+fn an_export_never_replaces_the_original() {
+    let dir = scratch_dir("exportoriginal");
+    let a = dir.join("a.jpg");
+    image::RgbImage::new(64, 48).save(&a).unwrap();
+    std::fs::write(dir.join("a-edited.jpg"), b"an earlier export").unwrap();
+    let original = std::fs::read(&a).unwrap();
+    let h = Headless::new();
+    let platform = FakePlatform::default();
+    let mut app = PhotoApp::with_platform(&h.gpu(), Box::new(platform.clone()));
+    h.frame(&mut app, Default::default());
+    app.add_to_shelf(&h.gpu(), vec![a.clone()]);
+    h.settle(&mut app, Duration::from_secs(30));
+    app.ask_to_export_for_tests(&h.ctx);
+    let asked = platform.0.lock().unwrap().requests.pop();
+    let Some(Request::ExportImage { dir: at, name }) = asked else {
+        panic!("{asked:?}");
+    };
+    assert_eq!((at, name.as_str()), (dir.clone(), "a-edited-2.jpg"));
+
+    #[cfg(unix)]
+    let link = {
+        let link = dir.join("link.jpg");
+        std::os::unix::fs::symlink(&a, &link).unwrap();
+        link
+    };
+    #[cfg(not(unix))]
+    let link = a.clone();
+    for target in [a.clone(), link] {
+        platform.answer(Response::ExportImage(target));
+        settle_export(&h, &mut app);
+        assert!(std::fs::read(&a).unwrap() == original, "original replaced");
+        let said = app.export_failure_for_tests().expect("refused");
+        assert!(said.contains("original"), "{said}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The window stays live behind a desktop's file dialog: what is exported is the photo the
+/// dialog was opened for, as it was then, and asking for anything else meanwhile changes
+/// nothing.
+#[test]
+fn an_export_is_of_the_photo_it_was_asked_for() {
+    let dir = scratch_dir("exportasked");
+    let (a, b) = (dir.join("a.png"), dir.join("b.png"));
+    image::RgbImage::new(64, 48).save(&a).unwrap();
+    image::RgbImage::new(30, 90).save(&b).unwrap();
+    let h = Headless::new();
+    let platform = FakePlatform::default();
+    let mut app = PhotoApp::with_platform(&h.gpu(), Box::new(platform.clone()));
+    h.frame(&mut app, Default::default());
+    app.add_to_shelf(&h.gpu(), vec![a.clone(), b.clone()]);
+    h.settle(&mut app, Duration::from_secs(30));
+    assert_eq!(app.loaded_path(), Some(a.as_path()));
+    app.ask_to_export_for_tests(&h.ctx);
+    platform.0.lock().unwrap().busy = true;
+
+    app.open_path(&h.gpu(), b.clone());
+    h.settle(&mut app, Duration::from_secs(30));
+    app.ask_to_export_for_tests(&h.ctx);
+    assert_eq!(platform.0.lock().unwrap().requests.len(), 1, "one dialog");
+
+    platform.0.lock().unwrap().busy = false;
+    let out = dir.join("out.png");
+    platform.answer(Response::ExportImage(out.clone()));
+    settle_export(&h, &mut app);
+    assert_eq!(app.export_failure_for_tests(), None);
+    assert_eq!(image::image_dimensions(&out).unwrap(), (64, 48), "not B");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// `key` with `modifiers`, and nothing held any more by the end of the frame.
+fn chord(k: egui::Key, modifiers: egui::Modifiers) -> egui::RawInput {
+    let mut input = key(k);
+    let egui::Event::Key { modifiers: m, .. } = &mut input.events[0] else {
+        unreachable!()
+    };
+    *m = modifiers;
+    input
+}
+
+fn shelve(h: &Headless, name: &str, n: usize) -> (PathBuf, Vec<PathBuf>, PhotoApp) {
+    let dir = scratch_dir(name);
+    let ps: Vec<PathBuf> = (1..=n).map(|i| dir.join(format!("p{i}.dng"))).collect();
+    for p in &ps {
+        write_dng(p, 320, 214);
+    }
+    let mut app = quiet_app(h);
+    h.frame(&mut app, Default::default());
+    app.add_to_shelf(&h.gpu(), ps.clone());
+    h.settle(&mut app, Duration::from_secs(30));
+    (dir, ps, app)
+}
+
+/// Culling with the rejects hidden: each one goes from the filmstrip as it is rejected, and
+/// the next key press goes on from where it was, not back to the first photo.
+#[test]
+fn stepping_on_from_a_hidden_photo_goes_on_from_its_place() {
+    let h = Headless::new();
+    let (dir, ps, mut app) = shelve(&h, "culling", 5);
+    app.filter.flag = photo_app::dam::FlagFilter::HideRejects;
+    for (key_pressed, want) in [(egui::Key::ArrowRight, 3), (egui::Key::ArrowLeft, 1)] {
+        app.open_path(&h.gpu(), ps[2].clone());
+        h.settle(&mut app, Duration::from_secs(30));
+        h.frame(&mut app, key(egui::Key::X));
+        h.settle(&mut app, Duration::from_secs(30));
+        h.frame(&mut app, key(key_pressed));
+        h.settle(&mut app, Duration::from_secs(30));
+        assert_eq!(
+            app.loaded_path(),
+            Some(ps[want].as_path()),
+            "{key_pressed:?}"
+        );
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Ctrl+A is what is shown, and a mark goes on nothing that is not.
+#[test]
+fn marks_go_only_on_selected_photos_that_are_shown() {
+    let h = Headless::new();
+    let (dir, ps, mut app) = shelve(&h, "marked", 4);
+    for p in &ps {
+        app.selection.selected.insert(p.clone());
+    }
+    app.filter.search_query = "p2".into();
+    app.set_rating_for_selection(5);
+    h.settle(&mut app, Duration::from_secs(30));
+    let ratings = |app: &PhotoApp| -> Vec<u8> {
+        ps.iter()
+            .map(|p| app.shelf.get(p).unwrap().metadata.rating)
+            .collect()
+    };
+    // P1 is open, so on screen; P3 and P4 are nowhere to be seen.
+    assert_eq!(ratings(&app), [5, 5, 0, 0]);
+    h.frame(&mut app, chord(egui::Key::A, egui::Modifiers::COMMAND));
+    assert_eq!(app.selection.count(), 1, "only what is shown");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A quick Ctrl+Z is over before its frame is drawn, and a button reached with Tab does not
+/// take every other shortcut with it.
+#[test]
+fn shortcuts_read_their_own_modifiers_and_work_past_a_focused_button() {
+    let h = Headless::new();
+    let (dir, ps, mut app) = shelve(&h, "shortcuts", 2);
+    app.edit(|s| s.exposure.params.ev = 1.0);
+    h.frame(&mut app, chord(egui::Key::Z, egui::Modifiers::COMMAND));
+    assert_eq!(app.stack().exposure.params.ev, 0.0, "undone");
+
+    for _ in 0..3 {
+        h.frame(&mut app, key(egui::Key::Tab));
+    }
+    assert!(
+        h.ctx.memory(|m| m.focused()).is_some(),
+        "Tab reached a button"
+    );
+    h.frame(&mut app, key(egui::Key::Num4));
+    assert_eq!(app.shelf.get(&ps[0]).unwrap().metadata.rating, 4);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A flip while framing is its own undo step, back to the photo as it was before framing
+/// began, and Cancel takes the flipped photo back to its old crop.
+#[test]
+fn a_flip_while_cropping_keeps_the_crop_undo_returns_to() {
+    let h = Headless::new();
+    let (dir, _, mut app) = shelve(&h, "cropflip", 1);
+    let crop = |x, y, width, height| photo_engine::Crop {
+        x,
+        y,
+        width,
+        height,
+    };
+    app.edit(|s| s.geometry.crop = crop(0.0, 0.0, 0.5, 1.0));
+    let before = app.stack().clone();
+    app.begin_crop();
+    app.edit(|s| s.geometry.crop = crop(0.2, 0.2, 0.2, 0.2));
+    let steps = app.history_len();
+    h.frame(&mut app, key(egui::Key::H));
+    assert_eq!(app.history_len(), steps + 1);
+    h.frame(&mut app, key(egui::Key::Escape));
+    assert!(!app.is_cropping());
+    let flipped = app.stack().geometry.crop;
+    assert_eq!(
+        (flipped.x, flipped.width),
+        (0.5, 0.5),
+        "the old crop, flipped"
+    );
+    app.undo();
+    assert_eq!(*app.stack(), before);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// After a run that ended badly the shelf comes back, but nothing is opened or decoded
+/// until the user says so: a photo that ended it would end every launch after it.
+#[test]
+fn a_bad_ending_is_not_repeated_by_opening_its_photo_again() {
+    let dir = scratch_dir("badending");
+    let settings = dir.join("settings");
+    let (a, b) = (dir.join("a.dng"), dir.join("b.dng"));
+    write_dng(&a, 320, 214);
+    write_dng(&b, 320, 214);
+    let h = Headless::new();
+    let launch =
+        || PhotoApp::with_platform(&h.gpu(), Box::new(RememberingPlatform(settings.clone())));
+    {
+        let mut app = launch();
+        h.frame(&mut app, key(egui::Key::Escape));
+        app.add_to_shelf(&h.gpu(), vec![a.clone(), b.clone()]);
+        app.open_path(&h.gpu(), b.clone());
+        h.settle(&mut app, Duration::from_secs(30));
+        app.edit(|s| s.exposure.params.ev = 0.5);
+        app.flush();
+        // Gone without shutdown.
+    }
+    for _ in 0..2 {
+        let mut app = launch();
+        h.settle(&mut app, Duration::from_secs(30));
+        assert_eq!(app.shelf.len(), 2);
+        assert_eq!(app.loaded_path(), None, "not opened by itself");
+        assert_eq!(app.thumbnails_for_tests(), 0, "nor decoded");
+        let said = app.notice_for_tests().unwrap().0;
+        assert!(said.contains("b.dng"), "{said}");
+    }
+    let mut app = launch();
+    h.settle(&mut app, Duration::from_secs(30));
+    app.press_notice_for_tests();
+    h.settle(&mut app, Duration::from_secs(30));
+    assert_eq!(app.loaded_path(), Some(b.as_path()));
+    assert!(app.thumbnails_for_tests() > 0);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A second Duckfoot leaves the first one's session and settings alone.
+#[test]
+fn a_second_window_does_not_take_over_the_first_ones_session() {
+    let dir = scratch_dir("second");
+    let settings = dir.join("settings");
+    let (a, b) = (dir.join("a.dng"), dir.join("b.dng"));
+    write_dng(&a, 320, 214);
+    write_dng(&b, 320, 214);
+    let h = Headless::new();
+    let launch =
+        || PhotoApp::with_platform(&h.gpu(), Box::new(RememberingPlatform(settings.clone())));
+    let mut first = launch();
+    h.frame(&mut first, key(egui::Key::Escape));
+    first.add_to_shelf(&h.gpu(), vec![a.clone()]);
+    h.settle(&mut first, Duration::from_secs(30));
+    first.flush();
+
+    let mut second = launch();
+    h.settle(&mut second, Duration::from_secs(30));
+    assert!(second.shelf.is_empty());
+    second.add_to_shelf(&h.gpu(), vec![b]);
+    h.settle(&mut second, Duration::from_secs(30));
+    second.set_ui_scale(1.3);
+    assert!(second.request_close());
+    drop(second);
+
+    assert!(first.request_close());
+    drop(first);
+    let mut again = launch();
+    h.settle(&mut again, Duration::from_secs(30));
+    assert_eq!(again.loaded_path(), Some(a.as_path()), "closed cleanly");
+    assert_eq!(again.settings_for_tests().ui_scale, 1.0);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Photos given on the command line are opened, over the last session's, wherever the
+/// command was run.
+#[test]
+fn a_photo_on_the_command_line_is_the_one_opened() {
+    let dir = scratch_dir("cmdline");
+    let settings = dir.join("settings");
+    let (a, b) = (dir.join("a.dng"), dir.join("b.dng"));
+    write_dng(&a, 320, 214);
+    write_dng(&b, 320, 214);
+    let h = Headless::new();
+    let launch =
+        || PhotoApp::with_platform(&h.gpu(), Box::new(RememberingPlatform(settings.clone())));
+    let mut app = launch();
+    h.frame(&mut app, key(egui::Key::Escape));
+    app.add_to_shelf(&h.gpu(), vec![a.clone()]);
+    h.settle(&mut app, Duration::from_secs(30));
+    assert!(app.request_close());
+    drop(app);
+
+    let mut app = launch();
+    app.open_from_outside(vec![b.clone()]);
+    h.settle(&mut app, Duration::from_secs(30));
+    assert_eq!(app.shelf.len(), 2);
+    assert_eq!(app.loaded_path(), Some(b.as_path()));
+
+    // A relative path is kept as an absolute one, so it is there next time.
+    let here = std::env::current_dir().unwrap();
+    app.open_from_outside(vec!["no-such-photo.dng".into()]);
+    h.frame(&mut app, Default::default());
+    let last = &app.shelf.iter().last().unwrap().path;
+    assert_eq!(*last, here.join("no-such-photo.dng"));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Closing waits for an export and then goes by itself; with edits that cannot be saved it
+/// asks, and either answer works.
+#[test]
+fn closing_waits_for_an_export_and_asks_about_unsaved_edits() {
+    let h = Headless::new();
+    let dir = scratch_dir("closing");
+    let a = dir.join("a.dng");
+    write_dng(&a, 640, 426);
+    let platform = FakePlatform::default();
+    let open = || {
+        let mut app = PhotoApp::with_platform(&h.gpu(), Box::new(platform.clone()));
+        h.frame(&mut app, Default::default());
+        app.add_to_shelf(&h.gpu(), vec![a.clone()]);
+        h.settle(&mut app, Duration::from_secs(30));
+        app
+    };
+    let mut app = open();
+    platform.answer(Response::ExportImage(dir.join("out.png")));
+    h.frame(&mut app, Default::default());
+    assert!(!app.export_finished());
+    assert!(!app.request_close(), "an export is being written");
+    settle_export(&h, &mut app);
+    h.frame(&mut app, Default::default());
+    assert!(app.quitting(), "closes once it is done");
+    assert!(dir.join("out.png").exists());
+    drop(app);
+
+    let mut app = open();
+    std::fs::create_dir_all(photo_engine::sidecar_path(&a)).unwrap();
+    app.edit(|s| s.exposure.params.ev = 0.5);
+    assert!(!app.request_close());
+    h.frame(&mut app, Default::default());
+    app.answer_quit_for_tests(false);
+    assert!(!app.quitting() && !app.is_asking_to_quit());
+    assert_eq!(app.stack().exposure.params.ev, 0.5);
+    assert!(!app.request_close());
+    app.answer_quit_for_tests(true);
+    assert!(app.quitting());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// An export that had to leave something out says what: a look whose file is gone, a
+/// watermark too long for the size it is written at.
+#[test]
+fn an_export_missing_its_look_or_watermark_says_so() {
+    let h = Headless::new();
+    let dir = scratch_dir("incomplete");
+    let a = dir.join("a.png");
+    image::RgbImage::new(200, 40).save(&a).unwrap();
+    let platform = FakePlatform::default();
+    let mut app = PhotoApp::with_platform(&h.gpu(), Box::new(platform.clone()));
+    h.frame(&mut app, Default::default());
+    app.add_to_shelf(&h.gpu(), vec![a.clone()]);
+    h.settle(&mut app, Duration::from_secs(30));
+    app.edit(|s| {
+        s.look.enabled = true;
+        s.look.params.path = Some(dir.join("gone.cube").to_string_lossy().into_owned());
+    });
+    let mark = photo_engine::watermark::Watermark {
+        text: photo_engine::watermark::ShortText::new(&"A very long name indeed ".repeat(4)),
+        size: 20.0,
+        ..Default::default()
+    };
+    app.export_settings.watermark = Some(mark);
+    let out = dir.join("out.png");
+    platform.answer(Response::ExportImage(out.clone()));
+    settle_export(&h, &mut app);
+    assert!(out.exists());
+    let said = app.error().expect("said so");
+    assert!(
+        said.contains("gone.cube") && said.contains("watermark"),
+        "{said}"
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }

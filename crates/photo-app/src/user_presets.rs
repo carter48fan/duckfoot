@@ -96,16 +96,11 @@ pub fn load_all(dir: &Path) -> Vec<(PathBuf, UserPreset)> {
         .flatten()
         .map(|e| e.path())
         .filter(|p| p.extension().is_some_and(|e| e == EXTENSION))
-        .filter_map(|path| {
-            let read = std::fs::read(&path)
-                .map_err(anyhow::Error::from)
-                .and_then(|b| UserPreset::from_json(&b));
-            match read {
-                Ok(p) => Some((path, p)),
-                Err(e) => {
-                    log::warn!("{}: {e:#}", path.display());
-                    None
-                }
+        .filter_map(|path| match read(&path) {
+            Ok(p) => Some((path, p)),
+            Err(e) => {
+                log::warn!("{}: {e:#}", path.display());
+                None
             }
         })
         .collect();
@@ -113,13 +108,39 @@ pub fn load_all(dir: &Path) -> Vec<(PathBuf, UserPreset)> {
     out
 }
 
-/// Write `preset` into `dir`, replacing one of the same name.
+/// Write `preset` into `dir`, replacing one of the same name. Names that differ only in
+/// what a file name cannot hold ("Warm?" and "Warm!") get a file each.
 pub fn save(dir: &Path, preset: &UserPreset) -> Result<PathBuf> {
     std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
-    let path = dir.join(preset.file_name());
+    let first = dir.join(preset.file_name());
+    let stem = first
+        .file_stem()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let path = std::iter::once(first)
+        .chain((2..1000).map(|n| dir.join(format!("{stem} ({n}).{EXTENSION}"))))
+        .find(|p| !p.exists() || read(p).is_ok_and(|there| there.name == preset.name))
+        .with_context(|| format!("no file name left for {}", preset.name))?;
     photo_engine::fsio::atomic_write_bytes(&path, preset.to_json().as_bytes())
         .with_context(|| format!("writing {}", path.display()))?;
     Ok(path)
+}
+
+fn read(path: &Path) -> Result<UserPreset> {
+    UserPreset::from_json(&std::fs::read(path)?)
+}
+
+/// `preset` under a name none of `have` has, unless one of them is the very same preset: a
+/// file from someone else never replaces a preset of one's own.
+fn under_a_free_name(preset: &UserPreset, have: &[(PathBuf, UserPreset)]) -> UserPreset {
+    let mut out = preset.clone();
+    let mut n = 2;
+    while have.iter().any(|(_, p)| p.name == out.name && *p != out) {
+        let base: String = preset.name.chars().take(74).collect();
+        out.name = format!("{base} {n}");
+        n += 1;
+    }
+    out
 }
 
 impl crate::PhotoApp {
@@ -180,6 +201,9 @@ impl crate::PhotoApp {
 
     pub(crate) fn export_user_preset(&mut self, ctx: &egui::Context, i: usize) {
         if let Some((_, preset)) = self.user_presets.get(i).cloned() {
+            if self.dialog_is_open() {
+                return;
+            }
             let name = preset.file_name();
             self.exporting_preset = Some(preset);
             self.request(ctx, crate::platform::Request::ExportPreset { name });
@@ -188,15 +212,14 @@ impl crate::PhotoApp {
 
     /// Add a preset file to the user's presets, under its own name.
     pub fn import_preset(&mut self, path: &Path) {
-        let read = std::fs::read(path)
-            .map_err(anyhow::Error::from)
-            .and_then(|b| UserPreset::from_json(&b));
+        let read = read(path);
         let (Some(dir), Ok(preset)) = (self.presets_dir(), read.as_ref()) else {
             if let Err(e) = read {
                 self.error = Some(format!("{}: {e:#}", path.display()));
             }
             return;
         };
+        let preset = &under_a_free_name(preset, &load_all(&dir));
         match save(&dir, preset) {
             Ok(_) => {
                 self.reload_user_presets();
@@ -291,6 +314,19 @@ mod tests {
         assert_eq!(names, ["Alpha", "b/w: soft"]);
         assert_eq!(all[0].1.stack, PhotoStack::default());
         assert!(all[1].0.ends_with("b_w_ soft.duckfoot-preset"));
+        // Another whose file name would be the same has a file of its own, and is the one
+        // replaced when saved again.
+        let twin = UserPreset::new("b/w? soft", PasteSet::default(), &PhotoStack::default());
+        let at = save(&dir, &twin).unwrap();
+        assert!(at.ends_with("b_w_ soft (2).duckfoot-preset"));
+        assert_eq!(save(&dir, &twin).unwrap(), at);
+        let all = load_all(&dir);
+        assert_eq!(all.len(), 3);
+        assert_eq!(all[1].1.stack, look(), "the first is as it was");
+        // One imported under a name already here is not the one here.
+        let theirs = UserPreset::new("Alpha", PasteSet::default(), &look());
+        assert_eq!(under_a_free_name(&theirs, &all).name, "Alpha 2");
+        assert_eq!(under_a_free_name(&all[0].1, &all).name, "Alpha");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

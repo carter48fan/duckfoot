@@ -957,6 +957,13 @@ fn encode<W: Write + Seek>(
         }
         ExportFormat::Webp => {
             let px = eight.expect("WebP is always 8-bit");
+            const WEBP_MAX: u32 = 16383;
+            if w.max(h) > WEBP_MAX {
+                bail!(
+                    "{w}x{h} is larger than WebP allows ({WEBP_MAX} pixels a side): choose a \
+                     smaller size, or another format"
+                );
+            }
             // `image` writes only lossless WebP; libwebp does both, but not metadata,
             // which goes in as RIFF chunks afterwards.
             let encoder = webp::Encoder::from_rgba(px, w, h);

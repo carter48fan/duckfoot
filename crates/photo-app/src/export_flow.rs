@@ -3,40 +3,51 @@
 use crate::*;
 
 impl PhotoApp {
-    /// Read the current frame back and write it, encoding off the UI thread.
-    pub(crate) fn export_to(&mut self, gpu: &Gpu, path: PathBuf) {
-        // The background comes off only in the Remove background tool, which saves with
-        // its own settings: a setting kept from before it had one stays out of this.
-        let settings = photo_engine::ExportSettings {
-            remove_background: false,
-            ..self.export_settings
-        };
-        self.export_with(gpu, path, settings);
+    /// The open photo as it stands, to export once a place for it is chosen. `cutout` is
+    /// the Remove background tool's settings, for its own save.
+    pub(crate) fn capture_export(
+        &self,
+        cutout: Option<photo_engine::ExportSettings>,
+    ) -> Option<PendingExport> {
+        Some(PendingExport {
+            source: self.loaded_path.clone()?,
+            stack: self.stack.clone(),
+            touchups: self.cutout_studio.touchups.clone(),
+            cutout,
+        })
     }
 
-    /// [`Self::export_to`] with `base` in place of the Export dialog's settings.
-    pub(crate) fn export_with(
-        &mut self,
-        gpu: &Gpu,
-        path: PathBuf,
-        base: photo_engine::ExportSettings,
-    ) {
-        // Renders the current stack at full resolution, whatever the preview is at, and
-        // never with the split.
-        let settings = photo_engine::ExportSettings {
-            format: match photo_engine::ExportFormat::from_path(&path) {
-                Ok(f) => f,
-                Err(e) => {
-                    self.export = Export::Failed(format!("{e:#}"));
-                    return;
-                }
-            },
-            ..base
-        };
-        let Some(source) = self.loaded_path.clone() else {
-            self.export = Export::Failed("no photo is open".into());
+    /// Write `what` to `path`, encoding off the UI thread. Renders its stack at full
+    /// resolution, whatever the preview is at, and never with the split.
+    pub(crate) fn export_to(&mut self, gpu: &Gpu, path: PathBuf, what: PendingExport) {
+        if matches!(self.export, Export::Writing { .. }) {
+            // One at a time: a second would be told of the first one's end.
+            self.set_status("Still exporting: try again once that is done");
             return;
+        }
+        let format = match photo_engine::ExportFormat::from_path(&path) {
+            Ok(f) => f,
+            Err(e) => {
+                self.export = Export::Failed(format!("{e:#}"));
+                return;
+            }
         };
+        let settings = photo_engine::ExportSettings {
+            format,
+            // The background comes off only in the Remove background tool, which saves with
+            // its own settings: a setting kept from before it had one stays out of this.
+            ..what.cutout.unwrap_or(photo_engine::ExportSettings {
+                remove_background: false,
+                ..self.export_settings
+            })
+        };
+        let source = what.source;
+        if batch::is_original(&path, &source) {
+            let e = batch::OVER_ORIGINAL.to_string();
+            self.set_status(format!("Export failed: {e}"));
+            self.export = Export::Failed(e);
+            return;
+        }
         // Exported on its own engine, from the file, through the same shader and stack
         // as the preview (Invariant 2). It costs a second decode, and a second copy of
         // the photo on the GPU while it runs; in return, editing, stepping to the next
@@ -47,19 +58,21 @@ impl PhotoApp {
         }
         let job = batch::ExportJob {
             source_path: source.clone(),
-            stack: self.stack.clone(),
-            crop: self.stack.geometry.crop,
+            crop: what.stack.geometry.crop,
+            stack: what.stack,
             output_path: path.clone(),
             recipe: batch::ExportRecipe::single(settings),
-            touchups: self.cutout_studio.touchups.clone(),
+            touchups: what.touchups,
         };
         let queue = self
             .single_export
             .get_or_insert_with(|| batch::ExportQueue::new(gpu.device.clone(), gpu.queue.clone()));
+        let stack = job.stack.clone();
         queue.start_batch(vec![job]);
         self.export = Export::Writing {
             path,
             source: Some(source),
+            stack: Box::new(stack),
             started: Instant::now(),
         };
     }
@@ -80,9 +93,10 @@ impl PhotoApp {
     }
 
     /// Default filename beside the source: DSC08450.ARW -> DSC08450.jpg. JPEG at the export
-    /// quality: what a photo is shared as, at a tenth of a PNG's size.
-    pub(crate) fn export_suggestion(&self) -> (PathBuf, String) {
-        let ext = self.export_settings.format.extension();
+    /// quality: what a photo is shared as, at a tenth of a PNG's size. A name already taken
+    /// there (a JPEG's own is, exported as a JPEG) gets `-edited`, then a number: what is
+    /// offered never replaces anything.
+    pub(crate) fn export_suggestion(&self, ext: &str) -> (PathBuf, String) {
         match &self.loaded_path {
             Some(src) => {
                 let stem = src
@@ -97,7 +111,12 @@ impl PhotoApp {
                     .filter(|d| d.is_dir())
                     .or_else(|| src.parent().map(PathBuf::from))
                     .unwrap_or_default();
-                (dir, format!("{stem}.{ext}"))
+                let name = std::iter::once(format!("{stem}.{ext}"))
+                    .chain(std::iter::once(format!("{stem}-edited.{ext}")))
+                    .chain((2..1000).map(|n| format!("{stem}-edited-{n}.{ext}")))
+                    .find(|name| !dir.join(name).exists())
+                    .unwrap_or_else(|| format!("{stem}.{ext}"));
+                (dir, name)
             }
             None => (PathBuf::new(), format!("untitled.{ext}")),
         }
@@ -107,6 +126,7 @@ impl PhotoApp {
         let Export::Writing {
             path,
             source,
+            stack,
             started,
         } = &mut self.export
         else {
@@ -117,6 +137,7 @@ impl PhotoApp {
             total,
             success,
             mut errors,
+            warnings,
         }) = finished
         else {
             // The worker does not wake the event loop; look again shortly, rather than
@@ -125,12 +146,14 @@ impl PhotoApp {
             return;
         };
         let (path, seconds) = (path.clone(), started.elapsed().as_secs_f32());
+        let stack = std::mem::take(&mut **stack);
         let outcome = if success == total {
             Some(Ok(()))
         } else if let Some((_, e)) = errors.pop() {
             Some(Err(e))
         } else {
             // Neither written nor failed: cancelled.
+            self.platform.export_abandoned(&path);
             self.set_status("Export cancelled");
             self.export = Export::Idle;
             return;
@@ -144,8 +167,16 @@ impl PhotoApp {
         match outcome {
             Some(Ok(())) => {
                 self.platform.export_completed(&path);
+                if !warnings.is_empty() {
+                    let notes: Vec<String> = warnings.into_iter().map(|(_, n)| n).collect();
+                    self.error = Some(format!(
+                        "Exported {}, but {}",
+                        file_name(&path),
+                        some_of(&notes)
+                    ));
+                }
                 if let Some(source) = source {
-                    self.exported_copy(&source);
+                    self.exported_copy(&source, &stack);
                 }
                 let msg = crate::i18n::tr_args(
                     "exported",
@@ -162,6 +193,7 @@ impl PhotoApp {
                 self.export = Export::Done { path, seconds };
             }
             Some(Err(e)) => {
+                self.platform.export_abandoned(&path);
                 self.set_status(format!("Export failed: {e}"));
                 self.export = Export::Failed(e);
             }
@@ -177,6 +209,7 @@ impl PhotoApp {
             total,
             success,
             errors,
+            warnings,
         }) = queue.take_finished()
         {
             if success + errors.len() < total {
@@ -188,10 +221,32 @@ impl PhotoApp {
                     "Batch export complete: {success}/{total} photos rendered."
                 ));
             } else {
-                self.set_status(format!(
-                    "Batch export finished with {} errors out of {total} jobs",
-                    errors.len()
+                self.set_status(format!("Batch export: {success} of {total} written"));
+            }
+            // Named, and kept up until dismissed: which photos to look at again.
+            let named = |list: &[(PathBuf, String)]| {
+                let list: Vec<String> = list
+                    .iter()
+                    .map(|(path, e)| match path.file_name() {
+                        Some(_) => format!("{} ({e})", file_name(path)),
+                        None => e.clone(),
+                    })
+                    .collect();
+                some_of(&list)
+            };
+            let mut said = Vec::new();
+            if !errors.is_empty() {
+                said.push(format!(
+                    "{} of {total} not exported: {}",
+                    errors.len(),
+                    named(&errors)
                 ));
+            }
+            if !warnings.is_empty() {
+                said.push(format!("Exported incomplete: {}", named(&warnings)));
+            }
+            if !said.is_empty() {
+                self.error = Some(said.join("\n"));
             }
         } else if queue.is_running() {
             // The worker does not wake the event loop; keep the progress bar moving.

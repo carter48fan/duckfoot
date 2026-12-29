@@ -101,6 +101,10 @@ pub trait Platform: Send {
     /// platforms to request system indexing into the media library/gallery.
     fn export_completed(&mut self, _path: &std::path::Path) {}
 
+    /// Called when nothing was written to a path this platform gave for an export: it was
+    /// cancelled, or failed.
+    fn export_abandoned(&mut self, _path: &std::path::Path) {}
+
     /// One photo at a time: opening a photo replaces the one open, with no shelf of others
     /// behind it, and the next launch starts empty. A phone's photos already live in its
     /// gallery, and one picked is the point of the session.

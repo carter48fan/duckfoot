@@ -188,7 +188,11 @@ fn chip_painted(
 
     let hovered = enabled && response.hovered();
     let idle = if outlined {
-        Color32::from_gray(0x2a)
+        if enabled {
+            OUTLINE
+        } else {
+            BORDER
+        }
     } else {
         Color32::TRANSPARENT
     };
@@ -197,7 +201,7 @@ fn chip_painted(
     } else if hovered {
         (
             Color32::TRANSPARENT,
-            if outlined { BORDER_HI } else { idle },
+            if outlined { TEXT_FAINT } else { idle },
             TEXT_HI,
         )
     } else if enabled {
@@ -281,7 +285,7 @@ pub fn button_sized(
         (_, false, _) => (BG_950, BORDER, TEXT_FAINT),
         (Kind::Primary, true, false) => (BG_950, ACCENT, ACCENT),
         (Kind::Primary, true, true) => (ACCENT, ACCENT, Color32::BLACK),
-        (Kind::Secondary, true, false) => (BG_950, Color32::from_gray(0x2a), TEXT),
+        (Kind::Secondary, true, false) => (BG_950, OUTLINE, TEXT),
         (Kind::Secondary, true, true) => (BG_950, ACCENT, ACCENT),
         (Kind::Accent, true, false) => (BG_950, ACCENT.linear_multiply(0.6), ACCENT),
         (Kind::Accent, true, true) => (BG_950, ACCENT, ACCENT),

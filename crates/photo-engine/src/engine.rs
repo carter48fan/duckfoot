@@ -672,6 +672,10 @@ pub struct Engine {
     look_table_view: wgpu::TextureView,
     look_path: Option<String>,
     look_loaded: bool,
+    /// Why the look last asked for is not applied.
+    look_problem: Option<String>,
+    /// What the last export went without, if the GPU had no room for it.
+    export_note: std::sync::Mutex<Option<String>>,
     /// While set, a Remove spot that moved is healed from its source instead of filled:
     /// see [`Engine::hold_fills`].
     fills_held: bool,
@@ -1662,6 +1666,8 @@ impl Engine {
             look_table_view,
             look_path: None,
             look_loaded: false,
+            look_problem: None,
+            export_note: Default::default(),
             fills_held: false,
             async_fills: false,
             fill_worker: None,
@@ -2038,6 +2044,7 @@ impl Engine {
             return;
         }
         self.look_loaded = false;
+        self.look_problem = None;
         if let Some(path) = &wanted {
             const MAX_CUBE_BYTES: u64 = 16 << 20;
             let read_cube = || -> Result<crate::lut3d::Lut3D> {
@@ -2058,7 +2065,10 @@ impl Engine {
                     write_table(queue, &self.look_table, &lut.bake());
                     self.look_loaded = true;
                 }
-                Err(e) => log::warn!("the look {path} could not be used: {e:#}"),
+                Err(e) => {
+                    log::warn!("the look {path} could not be used: {e:#}");
+                    self.look_problem = Some(format!("its look {path} was not applied: {e:#}"));
+                }
             }
         }
         self.look_path = wanted;
@@ -2125,6 +2135,16 @@ impl Engine {
             any = true;
         }
         any
+    }
+
+    /// What the export just made is missing that its edits ask for.
+    pub fn export_problems(&self) -> Vec<String> {
+        let note = self.export_note.lock().unwrap_or_else(|e| e.into_inner());
+        self.look_problem
+            .iter()
+            .chain(note.iter())
+            .cloned()
+            .collect()
     }
 
     /// Whether the Look module's file read, so the look is being applied.
@@ -2284,6 +2304,11 @@ impl Engine {
         stack: &PhotoStack,
         level: u32,
     ) -> (Option<Denoised>, Option<u32>) {
+        let note = |said: Option<&str>| {
+            let mut note = self.export_note.lock().unwrap_or_else(|e| e.into_inner());
+            *note = said.map(String::from);
+        };
+        note(None);
         let Some(image) = &self.image else {
             return (None, None);
         };
@@ -2317,6 +2342,9 @@ impl Engine {
                     }
                 }
                 log::warn!("{e:#}; exporting without noise reduction");
+                note(Some(
+                    "its noise reduction was left out: the GPU has too little memory for it",
+                ));
                 (None, None)
             }
         }

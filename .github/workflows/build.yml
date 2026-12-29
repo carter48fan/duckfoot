@@ -110,6 +110,12 @@ jobs:
             IS_RELEASE="false"
           fi
 
+          # A typed "1" or "1.0" would build everything and publish a release of that name.
+          if ! [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$ ]]; then
+            echo "::error::'$TAG' is not a version tag: use v1.2.3 or v1.2.3-beta.1."
+            exit 1
+          fi
+
           VERSION="${TAG#v}"
           echo "tag=$TAG" >> "$GITHUB_OUTPUT"
           echo "version=$VERSION" >> "$GITHUB_OUTPUT"
@@ -631,7 +637,15 @@ jobs:
           # A tag of that name already on another commit is never moved: that would change
           # what an existing tag means. The release would point at it, so stop instead.
           if [[ "$GITHUB_REF" != refs/tags/* ]]; then
-            at=$(gh api "repos/$GH_REPO/git/ref/tags/$RELEASE_TAG" --jq .object.sha 2>/dev/null || true)
+            # On a 404 (no such tag, as for any new version) gh prints the error's JSON to
+            # stdout, which is not a commit.
+            if ! at=$(gh api "repos/$GH_REPO/git/ref/tags/$RELEASE_TAG" --jq .object.sha 2>tag-error); then
+              if ! grep -q "HTTP 404" tag-error; then
+                echo "::error::Could not tell whether $RELEASE_TAG exists: $(cat tag-error)"
+                exit 1
+              fi
+              at=""
+            fi
             if [ -n "$at" ] && [ "$at" != "$GITHUB_SHA" ]; then
               echo "::error::Tag $RELEASE_TAG already exists on $at, not this commit."
               exit 1

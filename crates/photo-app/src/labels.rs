@@ -48,13 +48,10 @@ impl PhotoApp {
     /// Give the selection (or the open photo) `label`; if every one of them has it
     /// already, take it off instead, so the same key or swatch toggles it.
     pub fn set_label_for_selection(&mut self, label: Option<&str>) {
-        let paths: Vec<PathBuf> = if !self.selection.is_empty() {
-            self.selection.selected.iter().cloned().collect()
-        } else if let Some(p) = &self.loaded_path {
-            vec![p.clone()]
-        } else {
+        let paths = self.marked_paths();
+        if paths.is_empty() {
             return;
-        };
+        }
         self.set_label_for_paths(&paths, label);
     }
 
@@ -187,7 +184,7 @@ impl PhotoApp {
             return;
         }
         let paths: Vec<PathBuf> = if self.selection.count() > 1 {
-            self.selection.selected.iter().cloned().collect()
+            self.marked_paths()
         } else {
             vec![path]
         };
@@ -236,7 +233,7 @@ impl PhotoApp {
             if entered && !self.keyword_draft.trim().is_empty() {
                 let text = std::mem::take(&mut self.keyword_draft);
                 let paths: Vec<PathBuf> = if self.selection.count() > 1 {
-                    self.selection.selected.iter().cloned().collect()
+                    self.marked_paths()
                 } else {
                     vec![path.clone()]
                 };

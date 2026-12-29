@@ -99,7 +99,7 @@ impl PhotoApp {
                                 self.customize_body(ui);
                             } else if !loaded {
                                 ui.add_space(8.0);
-                                ui.label(theme::dim("Open a RAW to see its pipeline.").size(12.0));
+                                ui.label(theme::dim("Open a photo to edit it here.").size(12.0));
                             } else {
                                 match self.tool {
                                     Tool::Edit => self.pipeline_body(ui),
@@ -108,7 +108,10 @@ impl PhotoApp {
                                         self.looks_body(ui, true);
                                     }
                                     Tool::Cutout => {
-                                        let (changed, save) = self.cutout_studio.controls(ui);
+                                        let can_save =
+                                            !matches!(self.export, Export::Writing { .. });
+                                        let (changed, save) =
+                                            self.cutout_studio.controls(ui, can_save);
                                         if changed {
                                             self.cutout_studio.update_preview_texture(ui.ctx());
                                         }
@@ -303,9 +306,7 @@ impl PhotoApp {
             if head.toggled {
                 if let Some(were_on) = self.bypassed.remove(&group) {
                     for id in were_on {
-                        if let Some(on) = id.enabled_mut(&mut self.stack) {
-                            *on = true;
-                        }
+                        id.set_on(&mut self.stack, true);
                     }
                 } else {
                     let were_on: Vec<_> = switchable
@@ -314,9 +315,7 @@ impl PhotoApp {
                         .filter(|id| id.is_on(&self.stack))
                         .collect();
                     for &id in &were_on {
-                        if let Some(on) = id.enabled_mut(&mut self.stack) {
-                            *on = false;
-                        }
+                        id.set_on(&mut self.stack, false);
                     }
                     self.bypassed.insert(group, were_on);
                 }
@@ -347,9 +346,7 @@ impl PhotoApp {
                             let mut body_started = false;
                             self.module_body(ui, id, &mut body_changed, &mut body_started);
                             if body_changed {
-                                if let Some(on) = id.enabled_mut(&mut self.stack) {
-                                    *on = true;
-                                }
+                                id.set_on(&mut self.stack, true);
                             }
                             (body_changed, body_started, false)
                         };
@@ -391,7 +388,7 @@ impl PhotoApp {
         }
 
         if started {
-            self.history.checkpoint(&snapshot);
+            self.checkpoint(&snapshot);
         }
         if changed {
             self.needs_render = true;
@@ -433,15 +430,17 @@ impl PhotoApp {
             })
             .show(ui, |ui| {
                 ui.set_min_width(ui.available_width());
+                let mut on = id.is_on(&self.stack);
                 let head = widgets::module_header(
                     ui,
                     id.title(),
-                    id.enabled_mut(&mut self.stack),
+                    id.has_switch().then_some(&mut on),
                     &summary,
                     summary_colour,
                     false,
                 );
                 if head.toggled {
+                    id.set_on(&mut self.stack, on);
                     changed = true;
                     started = true;
                 }
@@ -462,9 +461,7 @@ impl PhotoApp {
                     let mut body_changed = false;
                     self.module_body(ui, id, &mut body_changed, &mut started);
                     if body_changed {
-                        if let Some(on) = id.enabled_mut(&mut self.stack) {
-                            *on = true;
-                        }
+                        id.set_on(&mut self.stack, true);
                     }
                     changed |= body_changed;
                     ui.add_space(6.0);
@@ -546,22 +543,24 @@ impl PhotoApp {
         } else {
             theme::TEXT_DIM
         };
+        let mut on = id.is_on(&self.stack);
         let head = widgets::module_header(
             ui,
             id.title(),
-            id.enabled_mut(&mut self.stack),
+            id.has_switch().then_some(&mut on),
             &summary,
             summary_colour,
             false,
         );
+        if head.toggled {
+            id.set_on(&mut self.stack, on);
+        }
         let mut changed = head.toggled;
         let mut started = head.toggled;
         let mut body_changed = false;
         self.module_body(ui, id, &mut body_changed, &mut started);
         if body_changed {
-            if let Some(on) = id.enabled_mut(&mut self.stack) {
-                *on = true;
-            }
+            id.set_on(&mut self.stack, true);
         }
         changed |= body_changed;
         if changed {
@@ -569,7 +568,7 @@ impl PhotoApp {
             self.needs_render = true;
         }
         if started {
-            self.history.checkpoint(&snapshot);
+            self.checkpoint(&snapshot);
         }
     }
 }

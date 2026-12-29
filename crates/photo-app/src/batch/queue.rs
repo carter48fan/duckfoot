@@ -45,6 +45,8 @@ pub enum ExportProgressMsg {
         total: usize,
         success: usize,
         errors: Vec<(PathBuf, String)>,
+        /// Photos written without something their edits or recipe ask for, and what.
+        warnings: Vec<(PathBuf, String)>,
     },
     /// The batch itself (not one photo of it) panicked; nothing more will come.
     Crashed(String),
@@ -69,6 +71,8 @@ pub enum ExportStatus {
         total: usize,
         success: usize,
         errors: Vec<(PathBuf, String)>,
+        /// Photos written without something their edits or recipe ask for, and what.
+        warnings: Vec<(PathBuf, String)>,
     },
 }
 
@@ -96,8 +100,11 @@ impl ExportQueue {
                 let mut engine = Engine::new(&device);
                 while let Ok(cmd) = cmd_rx.recv() {
                     // A Cancel with no batch running has nothing to stop.
-                    let jobs = match cmd {
-                        WorkerCommand::StartBatch(jobs) => Some(jobs),
+                    let built = match cmd {
+                        WorkerCommand::StartBatch(jobs) => Some(super::Built {
+                            jobs,
+                            failed: Vec::new(),
+                        }),
                         WorkerCommand::Build(request) => {
                             let _ = progress_tx.send(ExportProgressMsg::JobProgress {
                                 completed: 0,
@@ -108,12 +115,12 @@ impl ExportQueue {
                         }
                         WorkerCommand::Cancel => None,
                     };
-                    if let Some(jobs) = jobs {
+                    if let Some(built) = built {
                         // Each photo is already caught on its own; this catches the batch
                         // around them (a scoped thread's panic is re-raised here), so the
                         // queue reports an end instead of running forever.
                         let run = std::panic::AssertUnwindSafe(|| {
-                            run_batch(&device, &queue, &mut engine, jobs, &progress_tx, &stop)
+                            run_batch(&device, &queue, &mut engine, built, &progress_tx, &stop)
                         });
                         if let Err(panic) = std::panic::catch_unwind(run) {
                             let reason = panic
@@ -223,12 +230,14 @@ impl ExportQueue {
                         total,
                         success,
                         errors,
+                        warnings,
                     } => {
                         self.cancelling = false;
                         self.current_status = ExportStatus::Finished {
                             total,
                             success,
                             errors,
+                            warnings,
                         };
                     }
                 },
@@ -254,6 +263,7 @@ impl ExportQueue {
                 total,
                 success: completed,
                 errors: vec![(PathBuf::new(), reason)],
+                warnings: Vec::new(),
             };
         }
     }
@@ -306,19 +316,20 @@ fn run_batch(
     device: &wgpu::Device,
     queue: &wgpu::Queue,
     engine: &mut Engine,
-    jobs: Vec<ExportJob>,
+    built: super::Built,
     progress_tx: &Sender<ExportProgressMsg>,
     stop: &AtomicBool,
 ) {
-    let total = jobs.len();
+    let super::Built { jobs, failed } = built;
+    let total = jobs.len() + failed.len();
     let _ = progress_tx.send(ExportProgressMsg::Started { total });
     let cancelled = || stop.load(Ordering::SeqCst);
     let (decoded_tx, decoded_rx) = mpsc::sync_channel::<(ExportJob, anyhow::Result<Source>)>(0);
     let (rendered_tx, rendered_rx) = mpsc::sync_channel::<(ExportJob, Rendered)>(encoders());
     let rendered_rx = Mutex::new(rendered_rx);
-    let (done_tx, done_rx) = mpsc::channel::<(ExportJob, anyhow::Result<()>)>();
+    let (done_tx, done_rx) = mpsc::channel::<(ExportJob, anyhow::Result<Vec<String>>)>();
 
-    let (completed, errors) = thread::scope(|scope| {
+    let (completed, errors, warnings) = thread::scope(|scope| {
         // Decode, ahead of the GPU.
         scope.spawn(move || {
             for job in jobs {
@@ -354,7 +365,7 @@ fn run_batch(
         let done_tx_gpu = done_tx.clone();
         drop(done_tx);
         let counter = scope.spawn(move || {
-            let (mut completed, mut errors) = (0, Vec::new());
+            let (mut completed, mut errors, mut warnings) = (0, failed, Vec::new());
             for (job, outcome) in done_rx {
                 let name = job
                     .source_path
@@ -363,8 +374,11 @@ fn run_batch(
                     .unwrap_or("image")
                     .to_string();
                 match outcome {
-                    Ok(()) => {
+                    Ok(notes) => {
                         completed += 1;
+                        for note in notes {
+                            warnings.push((job.source_path.clone(), note));
+                        }
                         let _ = progress_tx.send(ExportProgressMsg::JobProgress {
                             completed,
                             total,
@@ -384,7 +398,7 @@ fn run_batch(
                     }
                 }
             }
-            (completed, errors)
+            (completed, errors, warnings)
         });
         // Render, on the GPU, here.
         for (job, source) in decoded_rx {
@@ -423,6 +437,7 @@ fn run_batch(
         total,
         success: completed,
         errors,
+        warnings,
     });
 }
 
@@ -438,8 +453,13 @@ fn decode(job: &ExportJob) -> anyhow::Result<Source> {
     }
 }
 
-/// A rendered export, and its HDR gain map when the recipe asks for one.
-type Rendered = (photo_engine::Exported, Option<photo_engine::GainMap>);
+/// A rendered export, its HDR gain map when the recipe asks for one, and what it had to go
+/// without.
+type Rendered = (
+    photo_engine::Exported,
+    Option<photo_engine::GainMap>,
+    Vec<String>,
+);
 
 /// The full-resolution export from the shader pipeline (Invariant 2), at the recipe's
 /// depth and in its space.
@@ -472,22 +492,52 @@ fn render(
     } else {
         None
     };
-    Ok((exported, gain))
+    Ok((exported, gain, engine.export_problems()))
 }
 
 /// Size, sharpen, encode and write it, through the same path the single export uses.
-fn write((exported, gain): Rendered, job: &ExportJob) -> anyhow::Result<()> {
+/// Why an export onto its own photo is refused.
+pub(crate) const OVER_ORIGINAL: &str =
+    "that is the original photo, which Duckfoot never writes over: choose another name";
+
+/// Whether writing `output` would replace the photo `source` is made from, by whatever
+/// name or symlink it is reached.
+pub(crate) fn is_original(output: &std::path::Path, source: &std::path::Path) -> bool {
+    let source = photo_engine::copies::source_file(source);
+    if output == source {
+        return true;
+    }
+    match (fs::canonicalize(output), fs::canonicalize(&source)) {
+        (Ok(a), Ok(b)) => a == b,
+        // Nothing there yet to replace.
+        _ => false,
+    }
+}
+
+/// Written to disk, with what it went without.
+fn write((exported, gain, mut notes): Rendered, job: &ExportJob) -> anyhow::Result<Vec<String>> {
+    if is_original(&job.output_path, &job.source_path) {
+        anyhow::bail!(OVER_ORIGINAL);
+    }
     if let Some(parent) = job.output_path.parent() {
         fs::create_dir_all(parent)?;
     }
     let info = photo_engine::read_export_info(&job.source_path);
+    let settings = &job.recipe.settings;
+    if let Some(mark) = settings.watermark.filter(|m| m.is_on()) {
+        let (w, h) = settings.sizing.target(exported.width(), exported.height());
+        if mark.rect(w, h).is_none() {
+            notes.push("its watermark was left out: it does not fit".into());
+        }
+    }
     exported.save_with(
         &job.output_path,
         &job.recipe.settings,
         info.as_ref(),
         &job.touchups,
         gain.as_ref(),
-    )
+    )?;
+    Ok(notes)
 }
 
 #[cfg(test)]

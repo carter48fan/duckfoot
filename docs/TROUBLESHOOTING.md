@@ -7,7 +7,7 @@ For the short, everyday version see the [README](../README.md#troubleshooting).
 
 **Everything is painfully slow** — you built in debug. Use `--release`.
 
-**The Open RAW… button does nothing** — no XDG desktop portal backend. Install
+**Open photo… does nothing** — no XDG desktop portal backend. Install
 `xdg-desktop-portal-gtk` (or `-cosmic` / `-kde`) and relog. Passing the file as a CLI
 argument or dragging it onto the window bypasses the dialog entirely.
 

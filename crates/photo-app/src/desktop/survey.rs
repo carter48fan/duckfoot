@@ -30,11 +30,17 @@ impl PhotoApp {
             .iter()
             .map(|&i| self.shelf[i].path.clone())
             .filter(|p| self.selection.is_selected(p))
-            .take(MAX)
             .collect();
+        let selected = paths.len();
+        let paths: Vec<PathBuf> = paths.into_iter().take(MAX).collect();
         if paths.len() < 2 {
             self.set_status("Select two photos or more to compare them (N)");
             return;
+        }
+        if selected > MAX {
+            self.set_status(format!(
+                "Comparing the first {MAX} of the {selected} selected photos"
+            ));
         }
         let focus = self
             .loaded_path
@@ -75,9 +81,9 @@ impl PhotoApp {
                 i.key_pressed(egui::Key::Escape) || i.key_pressed(egui::Key::N),
                 i.key_pressed(egui::Key::Enter),
                 i.key_pressed(egui::Key::ArrowLeft)
-                    || (i.key_pressed(egui::Key::Tab) && i.modifiers.shift),
+                    || crate::keys::hit(i, egui::Key::Tab, |m| m.shift),
                 i.key_pressed(egui::Key::ArrowRight),
-                i.key_pressed(egui::Key::Tab) && !i.modifiers.shift,
+                crate::keys::hit(i, egui::Key::Tab, |m| !m.shift),
             )
         });
         if left {

@@ -106,16 +106,17 @@ pub(crate) fn civil_from_days(z: i64) -> (i64, u32, u32) {
     (y, m, d)
 }
 
-/// The metadata of any photo the app opens: RAW through rawler, JPEG/PNG/TIFF/WebP
-/// through their EXIF block. `None` if there is none to read.
 /// What an export of the photo at `path` (a virtual copy's own path included) says about
-/// it: its file's EXIF, and the marks its sidecar holds.
+/// it: its file's EXIF, and the marks its sidecar holds, or those another application left
+/// for a photo that has no sidecar yet.
 pub fn read_export_info(path: &Path) -> Option<PhotoInfo> {
-    let catalog = crate::sidecar::load_sidecar_full(path)
-        .ok()
-        .flatten()
-        .map(|s| s.metadata);
-    let info = read_info(&crate::copies::source_file(path));
+    let file = crate::copies::source_file(path);
+    let catalog = match crate::sidecar::load_sidecar_full(path) {
+        Ok(Some(s)) => Some(s.metadata),
+        Ok(None) => crate::xmp::seed_metadata(&file),
+        Err(_) => None,
+    };
+    let info = read_info(&file);
     match (info, catalog) {
         (Some(info), catalog) => Some(PhotoInfo { catalog, ..info }),
         (None, Some(catalog)) => Some(PhotoInfo {
@@ -126,6 +127,8 @@ pub fn read_export_info(path: &Path) -> Option<PhotoInfo> {
     }
 }
 
+/// The metadata of any photo the app opens: RAW through rawler, JPEG/PNG/TIFF/WebP
+/// through their EXIF block. `None` if there is none to read.
 pub fn read_info(path: &Path) -> Option<PhotoInfo> {
     if crate::is_raster_path(path) {
         read_raster_info(path)
@@ -207,6 +210,7 @@ pub fn read_raw_info(path: &Path) -> Option<PhotoInfo> {
 fn raw_info(path: &Path) -> Option<PhotoInfo> {
     use rawler::decoders::RawDecodeParams;
     let source = rawler::rawsource::RawSource::new(path).ok()?;
+    crate::decode::vet_for_rawler(source.buf()).ok()?;
     let decoder = rawler::get_decoder(&source).ok()?;
     let meta = decoder
         .raw_metadata(&source, &RawDecodeParams::default())
@@ -270,6 +274,28 @@ fn gps_degrees(gps: &rawler::exif::ExifGPS) -> Option<(f64, f64)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_export_carries_the_marks_another_app_left() {
+        let dir = std::env::temp_dir().join(format!("duckfoot-seedexp-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let photo = dir.join("a.dng");
+        std::fs::write(&photo, b"no exif in this").unwrap();
+        assert!(read_export_info(&photo).is_none());
+        let marks = crate::AssetMetadata {
+            rating: 4,
+            title: Some("Harbour".into()),
+            ..Default::default()
+        };
+        let packet = crate::xmp::packet(&crate::xmp::ExportXmp {
+            marks: Some(&marks),
+            ..Default::default()
+        });
+        std::fs::write(dir.join("a.xmp"), packet.unwrap()).unwrap();
+        let catalog = read_export_info(&photo).unwrap().catalog.unwrap();
+        assert_eq!((catalog.rating, catalog.title), (4, marks.title));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 
     #[test]
     fn shutter_speeds_read_the_way_cameras_print_them() {

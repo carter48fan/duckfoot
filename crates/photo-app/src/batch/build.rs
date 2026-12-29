@@ -24,7 +24,14 @@ pub struct BuildRequest {
     pub out_dir: PathBuf,
 }
 
-pub fn build_jobs(request: BuildRequest) -> Vec<ExportJob> {
+/// A batch, built: what to export, and the outputs that cannot be, with why.
+#[derive(Debug, Default)]
+pub struct Built {
+    pub jobs: Vec<ExportJob>,
+    pub failed: Vec<(PathBuf, String)>,
+}
+
+pub fn build_jobs(request: BuildRequest) -> Built {
     let BuildRequest {
         paths,
         open,
@@ -33,7 +40,12 @@ pub fn build_jobs(request: BuildRequest) -> Vec<ExportJob> {
         out_dir,
     } = request;
     let mut jobs = Vec::new();
-    let mut claimed = HashSet::new();
+    let mut failed = Vec::new();
+    // The photos' own files are taken, whatever is said about replacing what is there.
+    let mut claimed: HashSet<PathBuf> = paths
+        .iter()
+        .map(|p| super::renamer::claim(&photo_engine::copies::source_file(p)))
+        .collect();
 
     for (seq_idx, src_path) in paths.iter().enumerate() {
         let file = photo_engine::copies::source_file(src_path);
@@ -47,7 +59,18 @@ pub fn build_jobs(request: BuildRequest) -> Vec<ExportJob> {
             _ => {
                 let (stack, meta) = match photo_engine::load_sidecar_full(src_path) {
                     Ok(Some(sc)) => (sc.stack, sc.metadata),
-                    _ => (None, photo_engine::AssetMetadata::default()),
+                    Ok(None) => (
+                        None,
+                        photo_engine::xmp::seed_metadata(&file).unwrap_or_default(),
+                    ),
+                    // Edits that cannot be read are not no edits: exported without them it
+                    // would pass for the finished photo.
+                    Err(e) => {
+                        for _ in &recipes {
+                            failed.push((src_path.clone(), format!("{e:#}")));
+                        }
+                        continue;
+                    }
                 };
                 // Never opened, or only rated: exported as shot, which includes the way
                 // the camera was held.
@@ -87,7 +110,7 @@ pub fn build_jobs(request: BuildRequest) -> Vec<ExportJob> {
             }
         }
     }
-    jobs
+    Built { jobs, failed }
 }
 
 #[cfg(test)]
@@ -110,7 +133,7 @@ mod tests {
             .into_iter()
             .take(2)
             .collect();
-        let jobs = build_jobs(BuildRequest {
+        let Built { jobs, failed } = build_jobs(BuildRequest {
             paths: vec![b.clone(), a.clone()],
             open: Some((a.clone(), open.clone(), 4)),
             recipes: recipes.clone(),
@@ -118,12 +141,47 @@ mod tests {
             out_dir: dir.join("out"),
         });
         assert_eq!(jobs.len(), 4);
+        assert!(failed.is_empty());
         assert_eq!(jobs[0].source_path, b);
         assert_eq!(jobs[3].source_path, a);
         assert_eq!(jobs[3].stack.exposure.params.ev, 1.5);
         assert_ne!(jobs[0].stack.exposure.params.ev, 1.5);
         let outputs: HashSet<_> = jobs.iter().map(|j| j.output_path.clone()).collect();
         assert_eq!(outputs.len(), 4, "every output has a name of its own");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A photo whose sidecar cannot be read is reported, once per recipe, and the rest go
+    /// on; and no output takes the name of a photo in the batch, even when told to
+    /// overwrite.
+    #[test]
+    fn a_damaged_sidecar_is_a_failure_and_originals_are_never_the_output() {
+        let dir = std::env::temp_dir().join(format!("duckfoot-build2-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (a, b) = (dir.join("a.jpg"), dir.join("b.jpg"));
+        for p in [&a, &b] {
+            image::RgbImage::new(8, 8).save(p).unwrap();
+        }
+        std::fs::write(photo_engine::sidecar_path(&a), b"{ damaged").unwrap();
+        let mut recipe = ExportRecipe::single(photo_engine::ExportSettings::new(
+            photo_engine::ExportFormat::Jpeg,
+        ));
+        recipe.subfolder = None;
+        let built = build_jobs(BuildRequest {
+            paths: vec![a.clone(), b.clone()],
+            open: None,
+            recipes: vec![recipe.clone(), recipe],
+            renamer: Renamer {
+                pattern: "{filename}".into(),
+                start_index: 1,
+                collision_policy: super::super::renamer::CollisionPolicy::Overwrite,
+            },
+            out_dir: dir.clone(),
+        });
+        assert_eq!(built.failed.len(), 2);
+        assert!(built.failed.iter().all(|(p, _)| *p == a));
+        let outputs: Vec<_> = built.jobs.iter().map(|j| j.output_path.clone()).collect();
+        assert_eq!(outputs, [dir.join("b_1.jpg"), dir.join("b_2.jpg")]);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

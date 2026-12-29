@@ -394,8 +394,8 @@ impl CutoutStudioState {
 
     /// The studio's controls, wherever they are shown: the desktop's Remove background
     /// tool, or the phone's Tools sheet. Returns whether the preview needs remaking, and whether
-    /// export was pressed.
-    pub fn controls(&mut self, ui: &mut egui::Ui) -> (bool, bool) {
+    /// export was pressed, which it cannot be unless `can_save` (one export at a time).
+    pub fn controls(&mut self, ui: &mut egui::Ui, can_save: bool) -> (bool, bool) {
         let mut trigger_export = false;
         let mut changed = false;
         let caption = |ui: &mut egui::Ui, text: &str| {
@@ -447,14 +447,14 @@ impl CutoutStudioState {
         }
         let mut shift_f = self.params.edge_shift as f32;
         if widgets::param_slider(ui, "edge shift", &mut shift_f, -10.0..=10.0, 0, 0.0)
-            .on_hover_text("Pull the edge in (negative) or push it out (positive), in pixels")
+            .on_hover_text("Pull the edge in (negative) or push it out (positive)")
             .changed()
         {
             self.params.edge_shift = shift_f.round() as i32;
             changed = true;
         }
         if widgets::param_slider(ui, "feather", &mut self.params.feather, 0.0..=10.0, 1, 1.0)
-            .on_hover_text("How soft the edge is, in pixels")
+            .on_hover_text("How soft the edge is")
             .changed()
         {
             changed = true;
@@ -531,8 +531,10 @@ impl CutoutStudioState {
             }
         });
         ui.add_space(2.0);
-        if widgets::button(ui, Kind::Primary, "Save cutout…", ui.available_width())
+        let width = ui.available_width();
+        if widgets::button_enabled(ui, can_save, Kind::Primary, "Save cutout…", width)
             .on_hover_text("A full-size PNG, with the edge settings and touch-ups")
+            .on_disabled_hover_text("An export is still being written")
             .clicked()
         {
             trigger_export = true;

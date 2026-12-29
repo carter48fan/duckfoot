@@ -82,8 +82,9 @@ impl SelectionModel {
         }
     }
 
-    /// Ctrl+A: select all items in the current view.
+    /// Ctrl+A: select all items in the current view, and only those.
     pub fn select_all(&mut self, all_items: &[PathBuf]) {
+        self.selected.clear();
         for item in all_items {
             self.selected.insert(item.clone());
         }

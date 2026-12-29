@@ -136,7 +136,7 @@ impl PhotoApp {
 
         let cutout_ready = self.loaded_path.is_some();
         widgets::menu_popup(&response, MENU_W, |ui| {
-            if menu_item(ui, "Open RAW…", "", true) {
+            if menu_item(ui, "Open photo…", "", true) {
                 self.pick_and_open(ui.ctx());
                 ui.close();
             }

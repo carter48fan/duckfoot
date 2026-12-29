@@ -1,7 +1,8 @@
 # Weekly fuzzing (WP5.1): every parser a hostile file reaches, ten minutes each, on a
-# nightly toolchain with cargo-fuzz; weekly rather than nightly, since eight targets cost
-# over an hour and a half of runner time, and it can be run by hand at any time. Found inputs are attached to the run; each becomes a
-# regression test once fixed (see decode.rs's hostile-input tests). Nothing waits on it.
+# nightly toolchain with cargo-fuzz; weekly rather than nightly, since ten targets cost
+# nearly two hours of runner time, and it can be run by hand at any time. Found inputs are
+# attached to the run, and an issue is opened that says so; each becomes a regression test
+# once fixed (see decode.rs's hostile-input tests). Nothing waits on it.
 name: fuzz
 
 on:
@@ -50,3 +51,40 @@ jobs:
         with:
           name: fuzz-${{ matrix.target }}
           path: fuzz/artifacts
+
+  # A red scheduled run is easy to miss: an issue is not. One at a time, added to by every
+  # failing run until it is closed. It names the targets only: what crashes a parser is not
+  # for a public issue, though the run's files are there for anyone signed in to download.
+  report:
+    needs: [fuzz]
+    if: failure()
+    runs-on: ubuntu-latest
+    permissions:
+      actions: read
+      issues: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      RUN: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+    steps:
+      - name: Open an issue, or add to the open one
+        run: |
+          set -e
+          title="Fuzzing failed"
+          failed=$(gh api "repos/$GH_REPO/actions/runs/$GITHUB_RUN_ID/jobs?per_page=100" \
+                     --jq '.jobs[] | select(.conclusion == "failure") | "- " + .name')
+          {
+            echo "The [fuzz run]($RUN) failed in:"
+            echo
+            echo "$failed"
+            echo
+            echo "If a parser failed, the input that did it is among the run's artifacts:"
+            echo "\`cargo +nightly fuzz run <target> <file>\` in \`fuzz/\` shows where."
+          } > body.md
+          open=$(gh issue list --state open --search "in:title \"$title\"" \
+                   --json number,title --jq "map(select(.title == \"$title\")) | .[0].number // empty")
+          if [ -n "$open" ]; then
+            gh issue comment "$open" --body-file body.md
+          else
+            gh issue create --title "$title" --body-file body.md
+          fi

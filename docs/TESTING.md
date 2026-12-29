@@ -8,12 +8,12 @@ Back to [building](./BUILDING.md) · [docs index](./README.md)
 cargo test --workspace
 ```
 
-Over 300 tests across the workspace covering the colour-matrix maths (inversion, neutral-maps-to-neutral,
+Over 450 tests across the workspace covering the colour-matrix maths (inversion, neutral-maps-to-neutral,
 singular-matrix fallback), white-balance normalisation, RCD and X-Trans demosaicing,
 pure-Rust ONNX inference (`u2netp.onnx`), monotone tone curve, banded 100MP+ export,
 GPU histogram computation, non-destructive geometry, sidecar persistence round-tripping,
-zero-allocation drag invariants (`tests/drag.rs`), 45 headless UI lifecycle tests (`tests/headless.rs`),
-and 48 real-GPU lavapipe pixel truth tests (`tests/gpu.rs`).
+zero-allocation drag invariants (`tests/drag.rs`), 75 headless UI lifecycle tests (`tests/headless.rs`),
+and 70 real-GPU lavapipe pixel truth tests (`tests/gpu.rs`).
 
 ## Smoke test in BOTH profiles
 

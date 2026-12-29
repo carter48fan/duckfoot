@@ -20,7 +20,7 @@ firing distinct barrels from a single stock.
              ▼                  ▼                  ▼
       [ 📷 Photo ]        [ 🎵 Audio ]       [ 🎬 Video ]
        RAW processor       stem stack         3-track timeline
-       SHIPPING (v0.3)     design only        design only
+       SHIPPING (v1.0)     design only        design only
 ```
 
 The design brief — what each barrel deliberately refuses to do, and why the pipeline is

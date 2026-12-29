@@ -386,7 +386,6 @@ impl PhotoApp {
                                 }
                             }
                             if response.drag_stopped() {
-                                self.history.checkpoint(&self.stack);
                                 self.tat_drag = None;
                             }
                         }
@@ -447,7 +446,10 @@ impl PhotoApp {
                                     CropDrag::Draw { anchor: to_norm(p) }
                                 }
                                 None => {
-                                    self.history.checkpoint(&self.stack);
+                                    // As PhotoApp::checkpoint, whose borrow this is in.
+                                    let mut before = self.stack.clone();
+                                    before.geometry.crop = self.crop_before;
+                                    self.history.checkpoint(&before);
                                     let v = p - framed_now.center();
                                     CropDrag::Rotate {
                                         centre: framed_now.center(),
@@ -1095,13 +1097,20 @@ impl PhotoApp {
             FontId::proportional(12.5),
             theme::TEXT_DIM,
         );
-        painter.text(
-            c + vec2(0.0, 40.0),
-            Align2::CENTER_CENTER,
-            "ARW · CR2 · CR3 · NEF · RAF · ORF · RW2 · DNG · and more",
+        let formats = if cfg!(feature = "heif") {
+            "RAW from most cameras · JPEG · HEIC · PNG · TIFF · WebP"
+        } else {
+            "RAW from most cameras · JPEG · PNG · TIFF · WebP"
+        };
+        let mut job = egui::text::LayoutJob::simple(
+            formats.into(),
             FontId::monospace(10.5),
             theme::TEXT_FAINT,
+            zone.width() - 24.0,
         );
+        job.halign = egui::Align::Center;
+        let galley = painter.layout_job(job);
+        painter.galley(c + vec2(0.0, 33.0), galley, theme::TEXT_FAINT);
         if let Some(err) = &self.error {
             let galley = painter.layout(
                 err.clone(),
@@ -1129,23 +1138,21 @@ impl PhotoApp {
     /// Export the cutout as the studio has it: a PNG, transparent or on catalog white,
     /// with its edge settings and touch-ups.
     pub(crate) fn export_cutout(&mut self, ctx: &egui::Context) {
-        let mut settings = self.export_settings;
-        settings.format = photo_engine::ExportFormat::Png;
-        settings.remove_background = true;
-        settings.cutout_params = self.cutout_studio.params;
-        settings.matte_color = if self.cutout_studio.export_matte_white {
-            Some([255, 255, 255])
-        } else {
-            None
+        // Its own settings, not the Export dialog's: a resize or a watermark set there has
+        // no place on a cutout. Only what a file may say, and its colours, are taken.
+        let settings = photo_engine::ExportSettings {
+            remove_background: true,
+            cutout_params: self.cutout_studio.params,
+            matte_color: self
+                .cutout_studio
+                .export_matte_white
+                .then_some([255, 255, 255]),
+            metadata: self.export_settings.metadata,
+            strip_location: self.export_settings.strip_location,
+            color_space: self.export_settings.color_space,
+            ..photo_engine::ExportSettings::new(photo_engine::ExportFormat::Png)
         };
-        // Its own settings, not the Export dialog's: saving a cutout leaves those alone.
-        let (dir, name) = self.export_suggestion();
-        let name = std::path::Path::new(&name)
-            .with_extension("png")
-            .to_string_lossy()
-            .into_owned();
-        self.cutout_export = Some(settings);
-        self.request(ctx, platform::Request::ExportImage { dir, name });
+        self.pick_export(ctx, Some(settings));
     }
 
     /// Prepare Cutout Studio with the current photo: renders an interactive ~1400px base image
@@ -1173,7 +1180,7 @@ impl PhotoApp {
                 (1400, 1400)
             };
 
-            let scale = 1400.0 / (crop_w.max(crop_h) as f32).max(1.0);
+            let scale = photo_engine::rembg::EDGE_REFERENCE / (crop_w.max(crop_h) as f32).max(1.0);
             let target_size = if scale < 1.0 {
                 Some((
                     ((crop_w as f32 * scale).round() as u32).max(1),

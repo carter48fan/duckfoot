@@ -42,7 +42,39 @@ What changes for people using Duckfoot, newest first. Versions are the release t
 - A JPEG's ratings no longer go into its RAW's `.xmp`.
 - CJK file and folder names show instead of boxes (using the system's font).
 
+### Your work is safer
+- **After a crash, Duckfoot lists your photos without opening any** and offers to load them,
+  so one bad file can no longer keep it from starting. Damaged and hostile files that used to exhaust
+  the computer's memory are refused.
+- **An export is never written over the original photo.** A JPEG exported as a JPEG is
+  offered a name ending in `-edited`, and a batch skips past the photos' own names.
+- **Quitting asks first** if edits could not be saved or an export is still running, inside
+  the app rather than through a system dialog that some Linux desktops lack.
+- **A second Duckfoot open at once** starts empty and leaves the first one's shelf and
+  settings alone.
+- Edits that cannot be saved stay on screen, with the reason, instead of being lost at the
+  next photo; edits kept elsewhere for a read-only folder no longer lose to an older file
+  or land on another card's photo of the same name.
+- A photo whose saved edits cannot be read is reported by a batch export, not exported
+  without them.
+- *Paste to all* works in the background, says which photos it could not change, and its
+  undo leaves alone any photo edited since.
+- An export that had to leave something out (a missing look file, a watermark that does not
+  fit, noise reduction without enough GPU memory) says so.
+- Presets with names that differ only in punctuation no longer replace each other, nor does
+  an imported one replace yours. Batch names that differ only in capitals get a file each.
+- The cutout's edge shift and feather look the same in the exported file as in the preview.
+- Cut, copy and paste keys, undo of a crop, and shortcuts with Ctrl held all do what they
+  say; the exported aperture and focal length are no longer rounded to one decimal.
+- `duckfoot --help` and `--version`.
+
 ### Android
+- **A photo's private copy is kept if you edited it after exporting it.** Before, it was
+  deleted with those edits.
+- Presets, and formats the phone does not take for a picture, are exported to
+  Download/Duckfoot; they used to fail. A cancelled or failed export no longer leaves an
+  empty picture in the gallery.
+- Changing the font size or language with Duckfoot open no longer restarts it.
 - The app is now signed with its own key, and test builds are a separate app
   ("Duckfoot testing") that can never replace it. **Earlier versions were signed with a
   public testing key: uninstall them once before installing this one** (export anything you

@@ -15,7 +15,7 @@ run opens on one welcome card that offers its tour, with Skip; after that the sa
 ## Where this document is aimed right now
 
 Duckfoot is built as a **native Rust application on wgpu**. **Barrel 1 — the photo studio
-and RAW processor — is shipping (`v0.3.x`)** across Linux, Windows, macOS, and Android.
+and RAW processor — is at 1.0** across Linux, Windows, macOS, and Android.
 Audio and Video are design, not code, and nothing in this repo should claim otherwise.
 
 Barrel 1 was built to answer one foundational question: *can a fixed-order RAW pipeline on

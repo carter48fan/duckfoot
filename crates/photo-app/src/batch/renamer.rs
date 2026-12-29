@@ -177,13 +177,15 @@ impl Renamer {
     ) -> Option<PathBuf> {
         let target = output_dir.join(self.format_filename(ctx));
         let taken = |p: &Path, claimed: &HashSet<PathBuf>| {
-            claimed.contains(p)
+            claimed.contains(&claim(p))
                 || (p.exists() && self.collision_policy != CollisionPolicy::Overwrite)
         };
 
         let chosen = if !taken(&target, claimed) {
             target
-        } else if self.collision_policy == CollisionPolicy::Skip && !claimed.contains(&target) {
+        } else if self.collision_policy == CollisionPolicy::Skip
+            && !claimed.contains(&claim(&target))
+        {
             return None;
         } else {
             let stem = target
@@ -206,9 +208,15 @@ impl Renamer {
                 })
                 .find(|candidate| !taken(candidate, claimed))?
         };
-        claimed.insert(chosen.clone());
+        claimed.insert(claim(&chosen));
         Some(chosen)
     }
+}
+
+/// What a claimed name is remembered as. `IMG_1.jpg` and `img_1.jpg` are one file on
+/// Windows and macOS, so they are one name here.
+pub(super) fn claim(path: &Path) -> PathBuf {
+    path.to_string_lossy().to_lowercase().into()
 }
 
 #[cfg(test)]
@@ -331,5 +339,32 @@ mod tests {
     fn an_undated_photo_says_so_rather_than_inventing_a_date() {
         let name = Renamer::new("{date}_{camera}").format_filename(&ctx(Path::new("/p/a.ARW")));
         assert_eq!(name, "undated_unknown-camera.jpg");
+    }
+
+    #[test]
+    fn names_that_differ_only_in_case_do_not_share_a_file() {
+        let renamer = Renamer {
+            collision_policy: CollisionPolicy::Overwrite,
+            ..Renamer::new("{filename}")
+        };
+        let mut claimed = HashSet::new();
+        let mut name = |source: &str| {
+            let ctx = RenameContext {
+                source_path: Path::new(source),
+                sequence_index: 0,
+                camera_model: None,
+                rating: 0,
+                custom_text: "",
+                target_extension: "jpg",
+                date: None,
+            };
+            let out = Path::new("/nowhere/out");
+            renamer.resolve_target_path(out, &ctx, &mut claimed)
+        };
+        assert_eq!(name("/a/IMG_1.ARW"), Some("/nowhere/out/IMG_1.jpg".into()));
+        assert_eq!(
+            name("/b/img_1.ARW"),
+            Some("/nowhere/out/img_1_1.jpg".into())
+        );
     }
 }

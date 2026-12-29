@@ -27,7 +27,8 @@
         <!-- screenOrientation fullUser: any way up, unless the user has locked rotation; the
              app lays itself out for the shape it gets (photo-app's `compact`).
              configChanges: rotating, folding or attaching a keyboard is a resize to the app,
-             not a restart. launchMode singleTask: "Open with Duckfoot" reaches the running
+             and a new font size or language nothing at all: never a restart, which the
+             native half does not survive. launchMode singleTask: "Open with Duckfoot" reaches the running
              app through onNewIntent. enableOnBackInvokedCallback=false keeps Back arriving
              as a key the app can handle (close crop, dialogs) before it leaves. -->
         <activity
@@ -35,7 +36,7 @@
             android:exported="true"
             android:launchMode="singleTask"
             android:screenOrientation="fullUser"
-            android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|density|keyboard|keyboardHidden|navigation|uiMode"
+            android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|density|keyboard|keyboardHidden|navigation|uiMode|fontScale|fontWeightAdjustment|locale|layoutDirection|colorMode"
             android:windowSoftInputMode="adjustResize">
 
             <meta-data
