@@ -175,6 +175,18 @@ pub fn check_pixels(width: u64, height: u64) -> Result<()> {
     Ok(())
 }
 
+/// Whether a JPEG holds next to nothing of the picture its header claims. Even a blank one
+/// takes a bit for each 8 × 8 block, eight times what is asked for here, so a photo cut
+/// short still opens. Decoding goes over the whole claimed picture for every scan, and a
+/// kilobyte claiming 245 MP kept a processor busy for nothing (found by the fuzzer).
+pub(crate) fn jpeg_is_hollow(bytes: &[u8], width: u32, height: u32) -> bool {
+    let scans = memchr::memmem::find_iter(bytes, &[0xFF, 0xDA]).count() as u64;
+    let pixels = u64::from(width) * u64::from(height);
+    // Four scans' worth at least; a progressive photo has about ten, and most of those add
+    // little to a blank one.
+    (bytes.len() as u64) < pixels.saturating_mul(scans.max(4)) / 16_384
+}
+
 pub fn decode_raster(bytes: &[u8]) -> Result<RasterImage> {
     use image::ImageDecoder;
     use rayon::prelude::*;
@@ -191,6 +203,9 @@ pub fn decode_raster(bytes: &[u8]) -> Result<RasterImage> {
             .context("decoding raster image format")?;
         let (w, h) = decoder.dimensions();
         check_pixels(u64::from(w), u64::from(h))?;
+        if bytes.starts_with(&[0xFF, 0xD8]) && jpeg_is_hollow(bytes, w, h) {
+            bail!("this file is damaged: almost nothing of its picture is there");
+        }
         let icc = decoder.icc_profile().ok().flatten();
         let img =
             image::DynamicImage::from_decoder(decoder).context("decoding raster image format")?;

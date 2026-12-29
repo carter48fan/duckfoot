@@ -176,7 +176,11 @@ pub fn decode_jpeg_scaled(jpeg: &[u8], want: u32) -> Option<(u32, u32, Vec<u8>)>
     let (w, h) = (info.width as u32, info.height as u32);
     // Before the decode allocates: a progressive JPEG keeps every coefficient at full size,
     // whatever size is asked for, so two kilobytes claiming 65,500 × 65,500 took 25 GB.
-    if w == 0 || h == 0 || crate::decode::check_pixels(w as u64, h as u64).is_err() {
+    if w == 0
+        || h == 0
+        || crate::decode::check_pixels(w as u64, h as u64).is_err()
+        || crate::decode::jpeg_is_hollow(jpeg, w, h)
+    {
         return None;
     }
     // Ask for the size that makes the long side `want`; the decoder rounds up to the
@@ -285,6 +289,32 @@ mod tests {
         jpeg[sof + 1] = 0xC2;
         jpeg[sof + 5..sof + 9].copy_from_slice(&[0xFF, 0xDC, 0xFF, 0xDC]);
         assert!(decode_jpeg_scaled(&jpeg, 64).is_none());
+    }
+
+    /// One claiming a size that is allowed, 245 MP, with nothing to fill it; and the emptiest
+    /// real photo, which still opens, as does what is left of a photo cut short.
+    #[test]
+    fn a_jpeg_with_nothing_in_it_is_refused_and_a_blank_one_is_not() {
+        let mut hollow = jpeg(16, 8);
+        let sof = hollow.windows(2).position(|w| w == [0xFF, 0xC0]).unwrap();
+        hollow[sof + 5..sof + 9].copy_from_slice(&[0x71, 0x08, 0x21, 0x10]);
+        assert!(decode_jpeg_scaled(&hollow, 64).is_none());
+        let e = crate::decode::decode_raster(&hollow).err().unwrap();
+        assert!(e.to_string().contains("almost nothing"), "{e}");
+
+        let white = image::GrayImage::from_pixel(3000, 2000, image::Luma([255]));
+        let mut blank = Vec::new();
+        image::codecs::jpeg::JpegEncoder::new_with_quality(&mut blank, 1)
+            .encode_image(&white)
+            .unwrap();
+        assert!(decode_jpeg_scaled(&blank, 64).is_some());
+        assert!(!crate::decode::jpeg_is_hollow(&blank, 3000, 2000));
+        let photo = jpeg(3000, 2000);
+        assert!(!crate::decode::jpeg_is_hollow(
+            &photo[..photo.len() / 20],
+            3000,
+            2000
+        ));
     }
 
     #[test]
