@@ -497,14 +497,22 @@ mod tests {
         assert_eq!(m.keywords, ["Dog", "cat"]);
     }
 
+    /// Set once per process, so every test that needs a fallback folder shares this one:
+    /// outside any one test's own folder, which it deletes.
+    fn fallback_for_tests() -> &'static Path {
+        let dir = std::env::temp_dir().join(format!("duckfoot-store-{}", std::process::id()));
+        FALLBACK_DIR.get_or_init(|| dir)
+    }
+
     /// A photo whose folder cannot be written keeps its edits in the fallback folder, is
     /// read back from there, and moves home once its folder takes writes again.
     #[cfg(unix)]
     #[test]
     fn edits_go_to_the_fallback_when_the_folder_is_read_only() {
+        let store = fallback_for_tests();
         use std::os::unix::fs::PermissionsExt;
         let root = std::env::temp_dir().join(format!("duckfoot-fallback-{}", std::process::id()));
-        let (locked, store) = (root.join("card"), root.join("store"));
+        let locked = root.join("card");
         fs::create_dir_all(&locked).unwrap();
         let raw = locked.join("a.png");
         fs::write(&raw, b"x").unwrap();
@@ -515,11 +523,10 @@ mod tests {
             let _ = fs::remove_dir_all(&root);
             return;
         }
-        set_fallback_dir(store.clone());
         let mut stack = PhotoStack::default();
         stack.exposure.params.ev = 0.7;
         let written = save_sidecar(&raw, &stack).expect("saved somewhere");
-        assert!(written.starts_with(&store), "{}", written.display());
+        assert!(written.starts_with(store), "{}", written.display());
         assert_eq!(load_sidecar(&raw).unwrap().unwrap().exposure.params.ev, 0.7);
 
         fs::set_permissions(&locked, fs::Permissions::from_mode(0o755)).unwrap();
@@ -538,9 +545,7 @@ mod tests {
         let root = std::env::temp_dir().join(format!("duckfoot-fallback2-{}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
         fs::create_dir_all(&root).unwrap();
-        set_fallback_dir(root.join("store"));
-        // Another test of this process may have set it first.
-        let store = FALLBACK_DIR.get().unwrap();
+        let store = fallback_for_tests();
         fs::create_dir_all(store).unwrap();
         let photo = root.join("DSC0001.dng");
         fs::write(&photo, b"card one").unwrap();
